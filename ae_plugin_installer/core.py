@@ -186,19 +186,34 @@ class Extractor:
             raise RuntimeError(msg.splitlines()[-1] if msg else f"код выхода {r.returncode}")
 
 
-def _registry_dirs(key, values):
+def _registry_dirs(key, values, *, subkeys=False):
     try:
         import winreg
     except ImportError:
         return []
+
+    def read_values(k):
+        for value in values:
+            try:
+                raw, _ = winreg.QueryValueEx(k, value)
+            except OSError:
+                continue
+            if isinstance(raw, str) and (path := raw.strip().strip('"')):
+                found.append(Path(os.path.expandvars(path)))
+
     found = []
     for hive in (winreg.HKEY_LOCAL_MACHINE, winreg.HKEY_CURRENT_USER):
         for view in (winreg.KEY_WOW64_64KEY, winreg.KEY_WOW64_32KEY):
             try:
                 with winreg.OpenKey(hive, key, 0, winreg.KEY_READ | view) as k:
-                    for v in values:
+                    read_values(k)
+                    if not subkeys:
+                        continue
+                    for i in range(winreg.QueryInfoKey(k)[0]):
                         try:
-                            found.append(Path(winreg.QueryValueEx(k, v)[0]))
+                            name = winreg.EnumKey(k, i)
+                            with winreg.OpenKey(k, name, 0, winreg.KEY_READ | view) as child:
+                                read_values(child)
                         except OSError:
                             pass
             except OSError:
@@ -562,6 +577,8 @@ def analyze(archive: Path, root: Path):
     """Строит план установки для уже распакованного в root архива."""
     chosen, others = choose_instructions(root)
     items = collect_items(root)
+    if archive == root and (is_cep_folder(root) or is_ofx_item(root)):
+        items.insert(0, root)
     plan = Plan(archive, root, chosen[0] if chosen else None, [], instructions=chosen)
     if others:
         plan.warnings.append("есть и другие текстовые файлы, они не используются: "
@@ -587,8 +604,8 @@ def analyze(archive: Path, root: Path):
                 plan.steps.append(step)
         # без инструкции установщик сами не запускаем — только сообщаем, что он есть
         for it in unmentioned_installers(items, payload):
-            plan.warnings.append(f"в архиве есть установщик «{it.relative_to(root)}» — инструкции к нему нет; "
-                                 "если это установщик плагина, запустите его вручную («Открыть распакованное»)")
+            plan.warnings.append(f"найден установщик «{it.relative_to(root)}» — инструкции к нему нет; "
+                                 "если это установщик плагина, запустите его вручную («Открыть папку»)")
     return plan
 
 
@@ -666,7 +683,8 @@ def action_targets(a: Action, ae_roots):
     if not a.dest:
         return []
     return [(t, a.kind == "copy" and (t / a.item.name).exists(),
-             not any(k in str(t).lower() for k in ("adobe", "ofx")), not t.exists())
+             a.dest.kind == "abs" and not any(k in str(t).lower() for k in ("adobe", "ofx")),
+             not t.exists())
             for t in a.dest.resolve(ae_roots)]
 
 
@@ -688,10 +706,25 @@ def remaining_manual(plan: Plan):
 
 # ---------------------------------------------------------------- environment
 
+def ae_install_root(folder: Path) -> Path | None:
+    """Принимает папку установки After Effects или её подпапку Support Files."""
+    try:
+        if (folder / "Support Files" / "AfterFX.exe").is_file():
+            return folder
+        if folder.name.lower() == "support files" and (folder / "AfterFX.exe").is_file():
+            return folder.parent
+    except OSError:
+        return None
+    return None
+
+
 def find_ae_installs():
     base = Path(os.environ.get("ProgramFiles", r"C:\Program Files")) / "Adobe"
-    roots = [p for p in base.glob("Adobe After Effects*") if (p / "Support Files" / "AfterFX.exe").exists()]
-    return sorted(roots, key=lambda p: p.name)
+    folders = list(base.glob("Adobe After Effects*"))
+    folders += _registry_dirs(r"SOFTWARE\Adobe\After Effects", ("InstallPath",), subkeys=True)
+    folders += _registry_dirs(r"SOFTWARE\Microsoft\Windows\CurrentVersion\App Paths\AfterFX.exe", ("", "Path"))
+    roots = {root for folder in folders if folder.is_absolute() and (root := ae_install_root(folder))}
+    return sorted(roots, key=lambda p: (p.name.casefold(), str(p).casefold()))
 
 
 def is_admin():
@@ -732,7 +765,7 @@ def log(line):
 # ---------------------------------------------------------------- execution
 
 def run_action(a: Action, plan: Plan, ui, ae_roots, sandbox=None):
-    name = a.item.relative_to(plan.root)
+    name = a.item.name if a.item == plan.root else a.item.relative_to(plan.root)
     if a.kind in ("run", "reg") and sandbox:
         ui.info(f"[sandbox] пропущено: {a.kind} {name}")
         return True
@@ -803,7 +836,7 @@ def execute(plan: Plan, ui, ae_roots, sandbox=None):
         for a in step.actions:
             if not run_action(a, plan, ui, ae_roots, sandbox):
                 ok = False
-                if not ui.ask("Ошибка. Продолжить установку этого архива?", default=False):
+                if not ui.ask("Ошибка. Продолжить установку?", default=False):
                     return False
     tail = remaining_manual(plan)
     if tail:

@@ -319,6 +319,57 @@ def test_split_steps_drops_spam_and_needs_sequential_numbers():
 
 # ---------------------------------------------------------------- выполнение
 
+def test_find_ae_installs_uses_registry_and_standard_folder(tmp_path, monkeypatch):
+    program_files = tmp_path / "Program Files"
+    standard = make(program_files / "Adobe" / "Adobe After Effects 2024", {"Support Files/AfterFX.exe": b""})
+    custom = make(tmp_path / "Custom AE", {"Support Files/AfterFX.exe": b""})
+    monkeypatch.setenv("ProgramFiles", str(program_files))
+
+    def registry_dirs(key, values, *, subkeys=False):
+        if key == r"SOFTWARE\Adobe\After Effects":
+            assert subkeys and "InstallPath" in values
+            return [standard / "Support Files", custom / "Support Files", tmp_path / "Removed AE"]
+        assert key.endswith(r"\App Paths\AfterFX.exe") and "" in values
+        return [custom]
+
+    monkeypatch.setattr(core, "_registry_dirs", registry_dirs)
+    assert core.find_ae_installs() == [standard, custom]
+
+
+@pytest.mark.parametrize("name, files, destination", [
+    ("Panel", {"CSXS/manifest.xml": "<ExtensionManifest/>"}, core.CEP_EXT),
+    ("Fx.ofx.bundle", {"Contents/Win64/Fx.ofx": b"ofx"}, core.OFX_DIR),
+])
+def test_analyze_and_install_a_dropped_plugin_bundle(tmp_path, monkeypatch, name, files, destination):
+    root = make(tmp_path / name, files)
+    monkeypatch.setattr(core, "LOG_FILE", tmp_path / "log.txt")
+    plan = core.analyze(root, root)
+    assert actions(plan) == [("copy", name, "abs", destination)]
+
+    sandbox = str(tmp_path / "sandbox")
+    assert core.execute(plan, RecordingUI(), [], sandbox)
+    target = core.sandboxed(Path(destination), sandbox) / name
+    for path in files:
+        assert (target / path).read_bytes() == (root / path).read_bytes()
+
+
+def test_install_to_custom_ae_folder(tmp_path, monkeypatch):
+    root = make(tmp_path / "Программы" / "AE 2026", {"Support Files/AfterFX.exe": b""})
+    assert core.ae_install_root(root) == root
+    assert core.ae_install_root(root / "Support Files") == root
+    assert core.ae_install_root(root.parent) is None
+
+    monkeypatch.setattr(core, "LOG_FILE", tmp_path / "log.txt")
+    plan = plan_for(tmp_path, {"Tool.jsx": b"script"})
+    target = root / "Support Files" / "Scripts" / "ScriptUI Panels"
+    [preview] = core.action_targets(plan.actions[0], [root])
+    assert preview == (target, False, False, True)
+
+    sandbox = str(tmp_path / "sandbox")
+    assert core.execute(plan, RecordingUI(), [root], sandbox)
+    assert (core.sandboxed(target, sandbox) / "Tool.jsx").read_bytes() == b"script"
+
+
 def test_plan_survives_json_roundtrip(tmp_path):
     plan = plan_for(tmp_path, {"read.txt": "Copy X.aex to " + MEDIACORE, "X.aex": b"x"})
     again = core.Plan.from_dict(plan.to_dict())

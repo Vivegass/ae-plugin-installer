@@ -1,5 +1,5 @@
 r"""
-AE Plugin Installer — окно с перетаскиванием архивов в стиле After Effects.
+AE Plugin Installer — окно с перетаскиванием архивов и папок в стиле After Effects.
 Разбор архивов и установка — в core.py, здесь только интерфейс.
 
 Почему установка идёт в отдельном процессе: Windows не пропускает перетаскивание
@@ -7,7 +7,7 @@ AE Plugin Installer — окно с перетаскиванием архиво�
 с обычными правами, а для установки запускает само себя с ключом --worker через UAC
 и получает ход установки построчно в JSON по локальному сокету.
 
-Запуск:  python -m ae_plugin_installer [архивы...] [--sandbox ПАПКА]
+Запуск:  python -m ae_plugin_installer [архивы и папки...] [--sandbox ПАПКА]
 """
 
 import ctypes
@@ -25,11 +25,12 @@ from ctypes import wintypes
 from dataclasses import dataclass
 from pathlib import Path
 
-from PySide6.QtCore import QObject, QRectF, QRunnable, QSettings, Qt, QThread, QThreadPool, Signal
+from PySide6.QtCore import (QObject, QRectF, QRunnable, QSettings, QSignalBlocker, Qt, QThread,
+                            QThreadPool, Signal)
 from PySide6.QtGui import (QColor, QFont, QIcon, QPainter, QPainterPath, QPalette, QPen,
                            QPixmap)
 from PySide6.QtWidgets import (QApplication, QCheckBox, QComboBox, QFileDialog, QFrame, QHBoxLayout,
-                               QHeaderView, QInputDialog, QLabel, QLineEdit, QMainWindow,
+                               QHeaderView, QInputDialog, QLabel, QLineEdit, QMainWindow, QMenu,
                                QMessageBox, QProgressBar, QPushButton, QSplitter,
                                QStackedWidget, QTextBrowser, QTreeWidget, QTreeWidgetItem,
                                QVBoxLayout, QWidget)
@@ -416,29 +417,37 @@ class Entry:
     status: str = "analyzing"
     error: str = ""
     password: str | None = None
+    is_folder: bool = False
 
 
 class AnalyzeSignals(QObject):
-    done = Signal(int, object, str)  # id, plan|None, tmp|error
+    done = Signal(int, object, str)  # id, plan|None, tmp (если есть) или ошибка
 
 
 class AnalyzeTask(QRunnable):
     def __init__(self, entry: Entry):
         super().__init__()
         self.entry_id, self.path, self.password = entry.id, entry.path, entry.password
+        self.is_folder = entry.is_folder
         self.signals = AnalyzeSignals()
 
     def run(self):
-        tmp = Path(tempfile.mkdtemp(prefix="aeinst_"))
+        tmp = None
         try:
-            core.extract(self.path, tmp, self.password)
-            core.extract_nested(tmp, self.password)
-            plan = core.analyze(self.path, tmp)
+            if self.is_folder:
+                if not self.path.is_dir():
+                    raise FileNotFoundError("папка недоступна")
+            else:
+                tmp = Path(tempfile.mkdtemp(prefix="aeinst_"))
+                core.extract(self.path, tmp, self.password)
+                core.extract_nested(tmp, self.password)
+            plan = core.analyze(self.path, tmp or self.path)
         except Exception as e:
-            shutil.rmtree(tmp, ignore_errors=True)
+            if tmp:
+                shutil.rmtree(tmp, ignore_errors=True)
             self.signals.done.emit(self.entry_id, None, str(e) or e.__class__.__name__)
             return
-        self.signals.done.emit(self.entry_id, plan, str(tmp))
+        self.signals.done.emit(self.entry_id, plan, str(tmp) if tmp else "")
 
 
 class InstallSession(QThread):
@@ -547,7 +556,7 @@ class Panel(QFrame):
 
 
 class DropZone(QFrame):
-    def __init__(self, on_browse):
+    def __init__(self, on_browse, on_browse_folder):
         super().__init__()
         self.setObjectName("DropZone")
         lay = QVBoxLayout(self)
@@ -556,19 +565,24 @@ class DropZone(QFrame):
         self.icon = icon = QLabel()
         icon.setAlignment(Qt.AlignmentFlag.AlignCenter)
         self.set_drag(False)
-        title = QLabel("Перетащите архивы сюда")
+        title = QLabel("Перетащите архивы или папки сюда")
         title.setObjectName("DropTitle")
         title.setAlignment(Qt.AlignmentFlag.AlignCenter)
-        hint = QLabel("zip · rar · 7z · tar — плагины и скрипты After Effects\nс инструкцией по установке внутри")
+        hint = QLabel("zip · rar · 7z · tar или распакованные папки\nс плагинами и скриптами After Effects")
         hint.setObjectName("DropHint")
         hint.setAlignment(Qt.AlignmentFlag.AlignCenter)
         browse = QPushButton("Выбрать файлы…")
         browse.clicked.connect(on_browse)
+        folder = QPushButton("Выбрать папку…")
+        folder.clicked.connect(on_browse_folder)
+        buttons = QHBoxLayout()
+        buttons.addWidget(browse)
+        buttons.addWidget(folder)
         lay.addWidget(icon)
         lay.addWidget(title)
         lay.addWidget(hint)
         lay.addSpacing(6)
-        lay.addWidget(browse, 0, Qt.AlignmentFlag.AlignCenter)
+        lay.addLayout(buttons)
 
     def set_drag(self, on):
         self.icon.setPixmap(line_pixmap("import", 44, C["blue"] if on else "#8c8c8c", 1.6))
@@ -589,6 +603,7 @@ class MainWindow(QMainWindow):
     def __init__(self, paths, sandbox=None):
         super().__init__()
         self.sandbox = sandbox
+        self.settings = QSettings("vvvkt", "AE Plugin Installer")
         self.entries: dict[int, Entry] = {}
         self.next_id = 1
         self.session: InstallSession | None = None
@@ -657,18 +672,17 @@ class MainWindow(QMainWindow):
         lbl = QLabel("Версия After Effects:")
         lbl.setObjectName("AppSub")
         self.ae_combo = QComboBox()
-        found = core.find_ae_installs()
-        for p in reversed(found):
-            self.ae_combo.addItem(p.name.replace("Adobe ", ""), [str(p)])
-        if len(found) > 1:
-            self.ae_combo.addItem("Во все версии", [str(p) for p in found])
-        if not found:
-            self.ae_combo.addItem("After Effects не найден", [])
-            self.ae_combo.setEnabled(False)
-        self.ae_combo.currentIndexChanged.connect(lambda _: self.render_plan())
+        self.ae_combo.setSizeAdjustPolicy(QComboBox.SizeAdjustPolicy.AdjustToMinimumContentsLengthWithIcon)
+        self.ae_combo.currentIndexChanged.connect(self._on_ae_changed)
+        self.btn_ae_folder = QPushButton("Папка…")
+        self.btn_ae_folder.setToolTip("Указать папку After Effects вручную или вернуть автопоиск")
+        menu = QMenu(self.btn_ae_folder)
+        menu.addAction("Выбрать папку After Effects…", self._browse_ae_folder)
+        self.ae_auto_action = menu.addAction("Вернуть автопоиск", self._reset_ae_folder)
+        self.btn_ae_folder.setMenu(menu)
+        self._refresh_ae_combo()
 
         # OFX-версии плагинов (Resolve, Vegas, Nuke…): по умолчанию — если такие программы есть
-        self.settings = QSettings("vvvkt", "AE Plugin Installer")
         self.ofx_box = QCheckBox("OFX-плагины")
         self.ofx_box.setToolTip("Ставить и OFX-версии плагинов — для DaVinci Resolve, Vegas, Nuke и др.\n"
                                 f"Папка: {core.OFX_DIR}")
@@ -678,7 +692,54 @@ class MainWindow(QMainWindow):
         h.addSpacing(14)
         h.addWidget(lbl)
         h.addWidget(self.ae_combo)
+        h.addWidget(self.btn_ae_folder)
         return bar
+
+    def _refresh_ae_combo(self):
+        saved = self.settings.value("ae_folder", "", type=str)
+        custom = core.ae_install_root(Path(saved)) if saved else None
+        with QSignalBlocker(self.ae_combo):
+            self.ae_combo.clear()
+            if custom:
+                self.ae_combo.addItem(f"Вручную: {custom.name}", [str(custom)])
+            else:
+                found = core.find_ae_installs()
+                for p in reversed(found):
+                    self.ae_combo.addItem(p.name.replace("Adobe ", ""), [str(p)])
+                if len(found) > 1:
+                    self.ae_combo.addItem("Во все версии", [str(p) for p in found])
+                if not found:
+                    self.ae_combo.addItem("After Effects не найден", [])
+        self.ae_auto_action.setEnabled(bool(saved))
+        self._update_ae_tooltip()
+
+    def _update_ae_tooltip(self):
+        self.ae_combo.setToolTip("\n".join(str(p) for p in self.ae_roots()))
+
+    def _on_ae_changed(self):
+        self._update_ae_tooltip()
+        self.render_plan()
+
+    def _browse_ae_folder(self):
+        roots = self.ae_roots()
+        picked = QFileDialog.getExistingDirectory(self, "Выберите папку After Effects",
+                                                   str(roots[0]) if roots else "")
+        if not picked:
+            return
+        root = core.ae_install_root(Path(picked))
+        if root is None:
+            self.message_box("After Effects не найден",
+                             "Выберите папку установки After Effects или её подпапку Support Files "
+                             "с файлом AfterFX.exe.", QMessageBox.Icon.Warning)
+            return
+        self.settings.setValue("ae_folder", str(root))
+        self._refresh_ae_combo()
+        self.render_plan()
+
+    def _reset_ae_folder(self):
+        self.settings.remove("ae_folder")
+        self._refresh_ae_combo()
+        self.render_plan()
 
     def hosts(self):
         return set(core.HOSTS) if self.ofx_box.isChecked() else {"ae"}
@@ -695,7 +756,7 @@ class MainWindow(QMainWindow):
         self.render_plan()
 
     def _build_archives_panel(self):
-        p = self.archives_panel = Panel("Архивы")
+        p = self.archives_panel = Panel("Архивы и папки")
         self.count_label = QLabel("")
         self.count_label.setObjectName("AppSub")
         p.header.addWidget(self.count_label)
@@ -704,7 +765,7 @@ class MainWindow(QMainWindow):
         zone_wrap = QWidget()
         zl = QVBoxLayout(zone_wrap)
         zl.setContentsMargins(12, 12, 12, 12)
-        self.drop_zone = DropZone(self.browse)
+        self.drop_zone = DropZone(self.browse, self.browse_folder)
         zl.addWidget(self.drop_zone)
         self.stack.addWidget(zone_wrap)
 
@@ -730,10 +791,12 @@ class MainWindow(QMainWindow):
         f.setSpacing(2)
         # как нижняя панель Project в AE: только значки, подписи — во всплывающих подсказках
         self.btn_add = QPushButton()
+        btn_add_folder = QPushButton()
         self.btn_remove = QPushButton()
         self.btn_clear = QPushButton()
         for b, glyph, tip, fn in ((self.btn_add, "add", "Добавить архивы…", self.browse),
-                                  (self.btn_remove, "trash", "Убрать выбранный архив", self.remove_selected),
+                                  (btn_add_folder, "folder", "Добавить распакованную папку…", self.browse_folder),
+                                  (self.btn_remove, "trash", "Убрать выбранный элемент", self.remove_selected),
                                   (self.btn_clear, "clear", "Очистить список", self.clear_all)):
             b.setObjectName("Tool")
             b.setIcon(line_icon(glyph))
@@ -746,12 +809,11 @@ class MainWindow(QMainWindow):
 
     def _build_plan_panel(self):
         p = self.plan_panel = Panel("План установки")
-        self.btn_open = QPushButton("Открыть распакованное")
+        self.btn_open = QPushButton("Открыть папку")
         self.btn_open.setObjectName("Flat")
         self.btn_open.setIcon(line_icon("folder"))
-        self.btn_open.setToolTip("Открыть в Проводнике распакованный архив — для ручной установки.\n"
-                                 "Это временная папка: она удаляется, когда архив убирают из списка "
-                                 "или закрывают программу.")
+        self.btn_open.setToolTip("Открыть файлы для ручной установки в Проводнике.\n"
+                                 "Для архивов открывается временная папка.")
         self.btn_open.clicked.connect(self.open_extracted)
         p.header.addWidget(self.btn_open)
         self.plan_view = QTextBrowser()
@@ -864,22 +926,36 @@ class MainWindow(QMainWindow):
                                                 f"Архивы ({exts});;Все файлы (*)")
         self.add_paths([Path(f) for f in files])
 
-    def add_paths(self, paths):
+    def browse_folder(self):
+        folder = QFileDialog.getExistingDirectory(self, "Выберите распакованную папку плагина")
+        if folder:
+            self.add_paths([folder], expand_archive_dirs=False)
+
+    def add_paths(self, paths, *, expand_archive_dirs=True):
         known = {e.path for e in self.entries.values()}
         for p in paths:
             p = Path(p).resolve()
-            found = sorted(x for x in p.iterdir() if x.is_file() and core.is_archive(x)) if p.is_dir() else [p]
+            found = [p]
+            if expand_archive_dirs and p.is_dir():
+                try:
+                    found = sorted(x for x in p.iterdir() if core.is_archive(x) and x.is_file()) or found
+                except OSError as e:
+                    self.log("error", f"Не удалось открыть папку {p}: {e}")
+                    continue
             for a in found:
-                if not (a.is_file() and core.is_archive(a)):
-                    self.log("warn", f"Не архив, пропускаю: {a.name}")
+                is_folder = a.is_dir()
+                if not is_folder and not (core.is_archive(a) and a.is_file()):
+                    self.log("warn", f"Не архив и не папка, пропускаю: {a.name}")
                     continue
                 if a in known:
                     continue
                 known.add(a)
-                e = Entry(self.next_id, a)
+                e = Entry(self.next_id, a, is_folder=is_folder)
                 self.next_id += 1
                 self.entries[e.id] = e
-                item = QTreeWidgetItem([a.name, "", self._size(a)])
+                item = QTreeWidgetItem([a.name, "", "" if is_folder else self._size(a)])
+                if is_folder:
+                    item.setIcon(0, line_icon("folder"))
                 item.setData(0, Qt.ItemDataRole.UserRole, e.id)
                 item.setToolTip(0, str(a))
                 self.tree.addTopLevelItem(item)
@@ -907,12 +983,12 @@ class MainWindow(QMainWindow):
     def _on_analyzed(self, entry_id, plan, info):
         self._tasks.discard(self.sender())
         e = self.entries.get(entry_id)
-        if e is None:  # архив убрали из списка, пока он распаковывался
-            if plan is not None:
+        if e is None:  # элемент убрали из списка во время анализа
+            if plan is not None and info:
                 shutil.rmtree(info, ignore_errors=True)
             return
         if plan is None:
-            if "нужен пароль" in info or "неверный пароль" in info:
+            if not e.is_folder and ("нужен пароль" in info or "неверный пароль" in info):
                 prompt = "Неверный пароль, попробуйте ещё раз:" if "неверный" in info else "Архив защищён паролем:"
                 pwd, ok = QInputDialog.getText(self, "Пароль", f"«{e.path.name}»\n{prompt}",
                                                QLineEdit.EchoMode.Password)
@@ -921,9 +997,9 @@ class MainWindow(QMainWindow):
                     self._start_analyze(e)
                     return
             e.status, e.error = "error", info
-            self.log("error", f"{e.path.name}: не удалось распаковать — {info}")
+            self.log("error", f"{e.path.name}: не удалось подготовить к установке — {info}")
         else:
-            e.plan, e.tmp = plan, Path(info)
+            e.plan, e.tmp = plan, Path(info) if info else None
             e.status = self._status_for(plan)
         self._update_item(e)
         self._refresh_buttons()
@@ -981,11 +1057,13 @@ class MainWindow(QMainWindow):
     def _refresh_buttons(self):
         busy = self.session is not None
         cur = self._current()
+        self.ae_combo.setEnabled(not busy and bool(self.ae_combo.currentData()))
+        self.btn_ae_folder.setEnabled(not busy)
         self.btn_install.setEnabled(not busy and cur is not None and cur.status in INSTALLABLE)
         self.btn_install_all.setEnabled(not busy and any(e.status == "ready" for e in self.entries.values()))
         self.btn_remove.setEnabled(not busy and cur is not None)
         self.btn_clear.setEnabled(not busy and bool(self.entries))
-        self.btn_open.setEnabled(cur is not None and cur.tmp is not None and cur.tmp.exists())
+        self.btn_open.setEnabled(cur is not None and cur.plan is not None and cur.plan.root.is_dir())
 
     def ae_roots(self):
         return [Path(p) for p in (self.ae_combo.currentData() or [])]
@@ -1000,16 +1078,17 @@ class MainWindow(QMainWindow):
             self.plan_summary.setText("")
             self.plan_view.setHtml(
                 f"<div style='color:{C['dim']}; margin-top:40px' align='center'>"
-                "Выберите архив слева, чтобы увидеть, что и куда будет установлено.</div>")
+                "Выберите архив или папку слева, чтобы увидеть план установки.</div>")
             return
         out = [f"<div style='font-size:12pt; font-weight:600; color:{C['bright']}'>{H(e.path.name)}</div>"]
         if e.status == "analyzing":
-            out.append(f"<p style='color:{C['dim']}'>Распаковка архива и разбор инструкции…</p>")
+            text = "Анализ папки и разбор инструкции…" if e.is_folder else "Распаковка архива и разбор инструкции…"
+            out.append(f"<p style='color:{C['dim']}'>{text}</p>")
             self.plan_summary.setText("")
             self.plan_view.setHtml("".join(out))
             return
         if e.status == "error":
-            out.append(f"<p style='color:{C['red']}'>Не удалось распаковать: {H(e.error)}</p>")
+            out.append(f"<p style='color:{C['red']}'>Не удалось подготовить к установке: {H(e.error)}</p>")
             self.plan_summary.setText("")
             self.plan_view.setHtml("".join(out))
             return
@@ -1115,20 +1194,21 @@ class MainWindow(QMainWindow):
         sb.setValue(sb.maximum())
 
     def open_extracted(self):
-        """Показывает распакованный архив в Проводнике: с выделенной инструкцией, если она есть."""
+        """Открывает папку в Проводнике и выделяет инструкцию, если она есть."""
         e = self._current()
-        if not e or not e.tmp or not e.tmp.exists():
+        if not e or not e.plan or not e.plan.root.is_dir():
             return
-        if e.plan and e.plan.instruction and e.plan.instruction.exists():
+        if e.plan.instruction and e.plan.instruction.exists():
             subprocess.Popen(["explorer", "/select,", str(e.plan.instruction)])
             return
-        folder = e.tmp
+        folder = e.plan.root
         # пропускаем обёртки вида Plugin_v1\Plugin_v1\ — папки, где лежит только одна папка
-        while True:
-            children = list(folder.iterdir())
-            if len(children) != 1 or not children[0].is_dir():
-                break
-            folder = children[0]
+        if e.tmp:
+            while True:
+                children = list(folder.iterdir())
+                if len(children) != 1 or not children[0].is_dir():
+                    break
+                folder = children[0]
         os.startfile(folder)
 
     def open_log_file(self):
@@ -1156,10 +1236,12 @@ class MainWindow(QMainWindow):
             return
         plans = [e.plan.only(hosts) for e in entries]
         roots = self.ae_roots()
-        if any(a.dest and a.dest.kind == "ae" for p in plans for a in p.actions) and not roots:
-            self.message_box("After Effects не найден",
-                             "Часть файлов нужно положить в папку After Effects, но он не найден.", QMessageBox.Icon.Warning)
-            return
+        if any(a.dest and a.dest.kind == "ae" for p in plans for a in p.actions):
+            if not roots or any(core.ae_install_root(root) is None for root in roots):
+                self.message_box("After Effects не найден",
+                                 "Для установки части файлов укажите действующую папку After Effects "
+                                 "через «Папка…» вверху окна.", QMessageBox.Icon.Warning)
+                return
         if not self.sandbox and core.ae_running():
             if not self.ask_box("After Effects запущен",
                                 "After Effects сейчас открыт. Занятые им файлы не заменятся, а новые плагины "
