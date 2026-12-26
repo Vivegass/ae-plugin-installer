@@ -15,6 +15,8 @@ import subprocess
 import sys
 import zipfile
 from dataclasses import dataclass, field, replace
+from enum import Enum
+from xml.etree import ElementTree
 from pathlib import Path
 
 ARCHIVE_EXT = {".zip", ".rar", ".7z", ".tar", ".gz", ".tgz", ".bz2", ".xz", ".cab"}
@@ -764,81 +766,356 @@ def log(line):
 
 # ---------------------------------------------------------------- execution
 
-def run_action(a: Action, plan: Plan, ui, ae_roots, sandbox=None):
+class Outcome(str, Enum):
+    PLANNED = "planned"
+    PREPARED = "prepared"
+    APPLIED = "applied"
+    NO_CHANGE = "no_change"
+    SKIPPED = "skipped"
+    FAILED = "failed"
+    CANCELLED = "cancelled"
+    REBOOT_PENDING = "reboot_pending"
+    NEEDS_REVIEW = "needs_review"
+
+
+@dataclass(frozen=True)
+class StepResult:
+    step: int                     # zero-based plan step and action, not instruction numbering
+    action: int | None
+    kind: str
+    status: Outcome
+    reason: str
+    target: str | None = None     # only where the action had a known filesystem target
+    code: int | None = None
+
+    @property
+    def requires_continuation(self) -> bool:
+        return (self.status in (Outcome.FAILED, Outcome.CANCELLED)
+                or (self.status == Outcome.NEEDS_REVIEW and self.reason == "unpack_interrupted"))
+
+
+@dataclass(frozen=True)
+class RunResult:
+    steps: tuple[StepResult, ...] = ()
+    stopped: bool = False
+    sandbox: bool = False
+
+    @property
+    def status(self) -> str:
+        states = {s.status for s in self.steps}
+        verified = {Outcome.APPLIED, Outcome.NO_CHANGE}
+        if Outcome.APPLIED in states and states - verified:
+            return "partial"
+        for state in (Outcome.FAILED, Outcome.CANCELLED, Outcome.REBOOT_PENDING,
+                      Outcome.NEEDS_REVIEW, Outcome.SKIPPED, Outcome.PREPARED, Outcome.PLANNED,
+                      Outcome.APPLIED, Outcome.NO_CHANGE):
+            if state in states:
+                return state.value
+        return Outcome.NO_CHANGE.value
+
+    @property
+    def succeeded(self) -> bool:
+        return bool(self.steps) and all(s.status in (Outcome.APPLIED, Outcome.NO_CHANGE) for s in self.steps)
+
+    def to_dict(self) -> dict:
+        return {"status": self.status, "steps": [{**vars(s), "status": s.status.value} for s in self.steps],
+                "stopped": self.stopped, "sandbox": self.sandbox}
+
+    @classmethod
+    def from_dict(cls, data) -> "RunResult":
+        def invalid():
+            raise ValueError("Некорректная структура результата установки")
+        if (not isinstance(data, dict) or set(data) != {"status", "steps", "stopped", "sandbox"}
+                or type(data["stopped"]) is not bool or type(data["sandbox"]) is not bool
+                or not isinstance(data["steps"], list) or not isinstance(data["status"], str)):
+            invalid()
+        steps = []
+        for row in data["steps"]:
+            if (not isinstance(row, dict) or set(row) != {"step", "action", "kind", "status", "reason", "target", "code"}
+                    or type(row["step"]) is not int or not isinstance(row["kind"], str)
+                    or not isinstance(row["reason"], str) or not isinstance(row["status"], str)
+                    or row["action"] is not None and type(row["action"]) is not int
+                    or row["target"] is not None and not isinstance(row["target"], str)
+                    or row["code"] is not None and type(row["code"]) is not int):
+                invalid()
+            steps.append(StepResult(**{**row, "status": Outcome(row["status"])}))
+        result = cls(tuple(steps), data["stopped"], data["sandbox"])
+        if data["status"] != result.status:
+            invalid()
+        return result
+
+    @classmethod
+    def from_worker_dict(cls, data, plan: Plan, roots, sandbox) -> "RunResult":
+        result = cls.from_dict(data)
+        def check(condition):
+            if not condition:
+                raise ValueError("Итог worker не соответствует плану установки")
+        check(result.sandbox == bool(sandbox))
+        fallback = StepResult(-1, None, "worker", Outcome.NEEDS_REVIEW, "worker_exception")
+        if result.steps == (fallback,):
+            check(result.stopped)
+            return result
+
+        missing = not roots and any(a.dest and a.dest.kind == "ae" for a in plan.actions)
+        pos = 0
+        stopped_rest = last_blocking = False
+        for i, step in enumerate(plan.steps):
+            actions = step.actions or ([None] if step.text else [])
+            for j, action in enumerate(actions):
+                kind = action.kind if action else "manual"
+                action_idx = j if action else None
+                check(pos < len(result.steps))
+                first = result.steps[pos]
+                ident = (i, action_idx, kind)
+                check((first.step, first.action, first.kind) == ident)
+                if missing:
+                    absent = action and action.dest and action.dest.kind == "ae"
+                    expected = (Outcome.FAILED, "no_ae_target") if absent else (Outcome.SKIPPED, "blocked_no_ae_target")
+                    check((first.status, first.reason) == expected and first.target is None and first.code is None)
+                    pos += 1
+                    continue
+                if first.reason == "stopped_before_action":
+                    check(result.stopped and (last_blocking or stopped_rest) and
+                          first == StepResult(*ident, Outcome.SKIPPED, "stopped_before_action"))
+                    pos += 1
+                    stopped_rest = True
+                    continue
+                check(not stopped_rest)
+                if kind in ("copy", "zxp") and action.dest:
+                    dests = [sandboxed(d, sandbox) for d in action.dest.resolve(roots)]
+                else:
+                    dests = []
+                last_blocking = False
+                for dest in dests or [None]:
+                    check(pos < len(result.steps))
+                    s = result.steps[pos]
+                    pos += 1
+                    check((s.step, s.action, s.kind) == ident)
+                    last_blocking |= s.requires_continuation
+                    if s.reason == "invalid_action":
+                        check(not dests and kind not in ("run","reg","manual") and
+                              s == StepResult(*ident, Outcome.FAILED, "invalid_action"))
+                    elif kind == "manual":
+                        later = any(next_step.actions for next_step in plan.steps[i+1:])
+                        check(s == StepResult(*ident, Outcome.NEEDS_REVIEW,
+                                              "manual_acknowledged" if later else "manual_outstanding"))
+                    elif kind in ("run","reg"):
+                        if sandbox:
+                            check(s == StepResult(*ident, Outcome.SKIPPED, "sandbox_external"))
+                        elif s.reason == "process_start_failed":
+                            check(s == StepResult(*ident, Outcome.FAILED, "process_start_failed"))
+                        else:
+                            check(s.target is None and type(s.code) is int)
+                            state, reason = _process_status(kind == "run" and action.item.suffix.lower() == ".msi", s.code)
+                            check((s.status, s.reason) == (state, reason))
+                    else:
+                        check(s.code is None and dest is not None and s.target)
+                        target = Path(s.target)
+                        if kind == "copy":
+                            check(target == dest / action.item.name)
+                        elif kind == "zxp":
+                            check(target == dest or target.parent == dest and _bundle_component(target.name))
+                        else:
+                            check(False)
+                        if s.status == Outcome.APPLIED:
+                            check(target != dest and s.reason == ("copied_to_sandbox" if sandbox else "copied"))
+                        elif s.status == Outcome.NEEDS_REVIEW:
+                            check(kind == "zxp" and target != dest and s.reason == "unpack_interrupted")
+                        else:
+                            check(s.status == Outcome.FAILED and (s.reason in ("access_denied","destination_error")
+                                  or kind=="zxp" and target==dest and s.reason=="invalid_zxp_manifest"))
+        check(pos == len(result.steps) and (not result.stopped or missing or stopped_rest or last_blocking))
+        check(not missing or result.stopped)
+        return result
+
+
+def _process_status(is_msi, code):
+    if is_msi and code in (3010, 1641):
+        return Outcome.REBOOT_PENDING, "msi_reboot"
+    if is_msi and code == 1602:
+        return Outcome.CANCELLED, "msi_cancelled"
+    if code != 0:
+        return Outcome.FAILED, "process_failed"
+    return Outcome.NEEDS_REVIEW, "external_unverified"
+
+
+RESULT_LABEL = {"applied": "Установлен", "no_change": "Без изменений",
+                "partial": "Частично выполнено", "failed": "Ошибка", "skipped": "Пропущено",
+                "cancelled": "Отменено", "reboot_pending": "Ожидает перезагрузки",
+                "needs_review": "Требуется проверка", "planned": "План", "prepared": "Подготовлено"}
+
+
+def describe_result(result: RunResult) -> str:
+    if result.sandbox and result.status == "applied":
+        return "Скопировано в песочницу"
+    label = RESULT_LABEL[result.status]
+    return f"{label} (песочница)" if result.sandbox else label
+
+
+class InvalidZxp(ValueError):
+    pass
+
+
+def _bundle_component(name):
+    # CEP bundle identity is a single portable component, never a filesystem path.
+    return (isinstance(name, str) and len(name) <= 160 and not Path(name).is_reserved()
+            and re.fullmatch(r"[A-Za-z0-9]+(?:[._-][A-Za-z0-9]+)*", name) is not None)
+
+
+def _zxp_target(z, destination):
+    manifest_name = "CSXS/manifest.xml"
+    matches = [info for info in z.infolist() if info.filename == manifest_name]
+    if len(matches) != 1 or not 0 < matches[0].file_size <= 1024 * 1024:
+        raise InvalidZxp("Манифест CEP отсутствует или недопустим")
+    try:
+        manifest = ElementTree.fromstring(z.read(matches[0]))
+    except (ElementTree.ParseError, UnicodeError, LookupError) as error:
+        raise InvalidZxp("Не удалось прочитать XML-манифест CEP") from error
+    bundle = manifest.get("ExtensionBundleId")
+    if (manifest.tag.rsplit("}", 1)[-1] != "ExtensionManifest" or not _bundle_component(bundle)
+            or not manifest.get("Version") or not manifest.get("ExtensionBundleVersion")
+            or not any(_bundle_component(ext.get("Id"))
+                       for ext in manifest.findall("./{*}ExtensionList/{*}Extension"))):
+        raise InvalidZxp("Неполный манифест или недопустимый ID пакета CEP")
+    target = destination / bundle
+    allowed = destination.resolve()
+    if target.resolve() != allowed / bundle:
+        raise InvalidZxp("Назначение пакета CEP не соответствует корневому каталогу")
+    return target
+
+
+def run_action_result(a: Action, plan: Plan, ui, ae_roots, sandbox=None, *, step=0, action=0, receipt_fixture=None):
+    """Report each destination independently. User continuation is the caller's decision."""
+    if receipt_fixture is not None:
+        from .mutations import checked
+        return checked(receipt_fixture, sandbox).apply_action(plan, a, step, action)
     name = a.item.name if a.item == plan.root else a.item.relative_to(plan.root)
+
+    def result(status, reason, target=None, code=None):
+        return StepResult(step, action, a.kind, status, reason, str(target) if target else None, code)
+
     if a.kind in ("run", "reg") and sandbox:
         ui.info(f"[sandbox] пропущено: {a.kind} {name}")
-        return True
-    if a.kind == "run":
-        ui.warn(f"Запускаю установщик {a.item.name} — пройдите его до конца, утилита подождёт...")
-        cmd = ["msiexec", "/i", str(a.item)] if a.item.suffix.lower() == ".msi" else [str(a.item)]
-        r = subprocess.run(cmd, cwd=a.item.parent)
-        log(f"{plan.archive.name}: запуск {a.item.name} (код {r.returncode})")
-        if r.returncode != 0:
-            ui.warn(f"Установщик завершился с кодом {r.returncode}")
-            return ui.ask("Продолжить?")
-        ui.ok("установщик завершён")
-        return True
-    if a.kind == "reg":
-        r = subprocess.run(["reg", "import", str(a.item)], capture_output=True, text=True, errors="replace",
-                           creationflags=NO_WINDOW)
-        log(f"{plan.archive.name}: reg import {a.item.name} (код {r.returncode})")
-        if r.returncode != 0:
-            ui.error(f"reg import: {(r.stderr or r.stdout).strip()}")
-            return False
-        ui.ok(f"импортирован {a.item.name}")
-        return True
-
-    ok = True
-    for d in a.dest.resolve(ae_roots):
-        d = sandboxed(d, sandbox)
+        return (result(Outcome.SKIPPED, "sandbox_external"),)
+    if a.kind in ("run", "reg"):
         try:
-            d.mkdir(parents=True, exist_ok=True)
-            if a.kind == "zxp":
-                with zipfile.ZipFile(a.item) as z:
-                    try:
-                        m = re.search(rb'ExtensionBundleId="([^"]+)"', z.read("CSXS/manifest.xml"))
-                        bundle = m.group(1).decode() if m else a.item.stem
-                    except KeyError:
-                        bundle = a.item.stem
-                    target = d / bundle
-                    z.extractall(target)
-            elif a.item.is_dir():
-                target = d / a.item.name
-                shutil.copytree(a.item, target, dirs_exist_ok=True)
+            if a.kind == "run":
+                ui.warn(f"Запускаю установщик {a.item.name} — жду завершения…")
+                msi = a.item.suffix.lower() == ".msi"
+                cmd = ["msiexec", "/i", str(a.item)] if msi else [str(a.item)]
+                r = subprocess.run(cmd, cwd=a.item.parent)
+                log(f"{plan.archive.name}: запуск {a.item.name} (код {r.returncode})")
             else:
-                target = d / a.item.name
-                shutil.copy2(a.item, target)
-            ui.ok(f"{name} → {target}")
-            log(f"{plan.archive.name}: {name} -> {target}")
-        except PermissionError as e:
-            ui.error(f"нет доступа: {e.filename or d} — нужны права администратора "
-                     f"или файл занят (закройте After Effects)")
-            ok = False
+                r = subprocess.run(["reg", "import", str(a.item)], capture_output=True, text=True,
+                                   errors="replace", creationflags=NO_WINDOW)
+                log(f"{plan.archive.name}: reg import {a.item.name} (код {r.returncode})")
         except OSError as e:
             ui.error(f"{name}: {e}")
-            ok = False
-    return ok
+            return (result(Outcome.FAILED, "process_start_failed"),)
+        state, reason = _process_status(a.kind == "run" and a.item.suffix.lower() == ".msi", r.returncode)
+        if state == Outcome.FAILED:
+            ui.error(f"{name}: процесс завершился с кодом {r.returncode}")
+        elif state == Outcome.REBOOT_PENDING:
+            ui.warn(f"MSI требует перезагрузку (код {r.returncode})")
+        elif state == Outcome.CANCELLED:
+            ui.warn("Установка отменена в окне MSI")
+        else:
+            ui.info(f"{name}: процесс завершился. Фактические изменения не проверены.")
+        return (result(state, reason, code=r.returncode),)
+
+    targets = a.dest.resolve(ae_roots) if a.dest and a.kind in ("copy", "zxp") else []
+    if not targets:
+        reason = "no_ae_target" if a.dest and a.dest.kind == "ae" else "invalid_action"
+        ui.error("Нет выбранной папки After Effects" if reason == "no_ae_target" else "Нет цели для действия")
+        return (result(Outcome.FAILED, reason),)
+    results = []
+    for d in targets:
+        d = sandboxed(d, sandbox)
+        target = None if a.kind == "zxp" else d / a.item.name
+        started_unpacking = False
+        try:
+            if a.kind == "zxp":
+                with zipfile.ZipFile(a.item) as z:
+                    target = _zxp_target(z, d)
+                    # Verify the identity before creating even the destination directory.
+                    d.mkdir(parents=True, exist_ok=True)
+                    started_unpacking = True
+                    z.extractall(target)
+            else:
+                d.mkdir(parents=True, exist_ok=True)
+                if a.item.is_dir():
+                    shutil.copytree(a.item, target, dirs_exist_ok=True)
+                else:
+                    shutil.copy2(a.item, target)
+        except InvalidZxp as e:
+            ui.error(f"{name}: {e}")
+            results.append(result(Outcome.FAILED, "invalid_zxp_manifest", d))
+        except (OSError, RuntimeError, zipfile.BadZipFile, UnicodeError, ValueError) as e:
+            ui.error(f"{name}: {e}")
+            # An interrupted extraction may have produced some files; never claim either success or absence.
+            if started_unpacking:
+                results.append(result(Outcome.NEEDS_REVIEW, "unpack_interrupted", target))
+            else:
+                results.append(result(Outcome.FAILED, "access_denied" if isinstance(e, PermissionError)
+                                      else "destination_error", target or d))
+        else:
+            ui.ok(f"{name} → {target}")
+            log(f"{plan.archive.name}: {name} -> {target}")
+            results.append(result(Outcome.APPLIED, "copied_to_sandbox" if sandbox else "copied", target))
+    return tuple(results)
+
+
+def run_action(a: Action, plan: Plan, ui, ae_roots, sandbox=None):
+    """Compatibility bool for callers interested only in fully applied actions."""
+    return RunResult(run_action_result(a, plan, ui, ae_roots, sandbox)).succeeded
+
+
+def execute_result(plan: Plan, ui, ae_roots, sandbox=None, *, receipt_fixture=None) -> RunResult:
+    if receipt_fixture is not None:
+        from .mutations import checked
+        return checked(receipt_fixture, sandbox).execute(plan, ui, ae_roots)
+    results = []
+    if not ae_roots and any(a.dest and a.dest.kind == "ae" for a in plan.actions):
+        ui.error("Выбранная версия After Effects не найдена. Установка не начата.")
+        for i, step in enumerate(plan.steps):
+            for j, a in enumerate(step.actions):
+                missing = a.dest is not None and a.dest.kind == "ae"
+                results.append(StepResult(i, j, a.kind, Outcome.FAILED if missing else Outcome.SKIPPED,
+                                          "no_ae_target" if missing else "blocked_no_ae_target"))
+            if step.text and not step.actions:
+                results.append(StepResult(i, None, "manual", Outcome.SKIPPED, "blocked_no_ae_target"))
+        return RunResult(tuple(results), True, bool(sandbox))
+    stopped = False
+    for i, step in enumerate(plan.steps):
+        if stopped:
+            for j, a in enumerate(step.actions):
+                results.append(StepResult(i, j, a.kind, Outcome.SKIPPED, "stopped_before_action"))
+            if step.text and not step.actions:
+                results.append(StepResult(i, None, "manual", Outcome.SKIPPED, "stopped_before_action"))
+            continue
+        if step.text:
+            ui.step(step.text)
+        if not step.actions and step.text:
+            later = any(s.actions for s in plan.steps[i + 1:])
+            if later:
+                ui.manual(step.text)
+            results.append(StepResult(i, None, "manual", Outcome.NEEDS_REVIEW,
+                                      "manual_acknowledged" if later else "manual_outstanding"))
+        for j, a in enumerate(step.actions):
+            if stopped:
+                results.append(StepResult(i, j, a.kind, Outcome.SKIPPED, "stopped_before_action"))
+                continue
+            handled = run_action_result(a, plan, ui, ae_roots, sandbox, step=i, action=j)
+            results.extend(handled)
+            if any(s.requires_continuation for s in handled):
+                stopped = not ui.ask("Шаг не выполнен. Продолжить установку?", default=False)
+    if not stopped:
+        tail = remaining_manual(plan)
+        if tail:
+            ui.remaining(tail)
+    return RunResult(tuple(results), stopped, bool(sandbox))
 
 
 def execute(plan: Plan, ui, ae_roots, sandbox=None):
-    """Выполняет план по шагам. Возвращает True, если всё прошло без ошибок."""
-    ok = True
-    steps = plan.steps
-    for i, step in enumerate(steps):
-        later_actions = any(s.actions for s in steps[i + 1:])
-        if step.text:
-            ui.step(step.text)
-        if not step.actions:
-            if step.text and later_actions:
-                ui.manual(step.text)
-            continue
-        for a in step.actions:
-            if not run_action(a, plan, ui, ae_roots, sandbox):
-                ok = False
-                if not ui.ask("Ошибка. Продолжить установку?", default=False):
-                    return False
-    tail = remaining_manual(plan)
-    if tail:
-        ui.remaining(tail)
-    return ok
+    """Compatibility API. New callers should retain the complete execute_result."""
+    return execute_result(plan, ui, ae_roots, sandbox).succeeded

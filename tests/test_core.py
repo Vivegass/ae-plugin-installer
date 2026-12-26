@@ -387,7 +387,10 @@ def test_execute_in_sandbox_copies_files_and_skips_reg(tmp_path, monkeypatch):
     })
     sandbox = tmp_path / "sandbox"
     ui = RecordingUI()
-    assert core.execute(plan, ui, ae_roots=[], sandbox=str(sandbox))
+    result = core.execute_result(plan, ui, ae_roots=[], sandbox=str(sandbox))
+    assert result.status == "partial" and not result.succeeded
+    assert [(s.kind, s.status) for s in result.steps] == [("reg", "skipped"), ("copy", "applied"),
+                                                         ("copy", "applied")]
     target = core.sandboxed(Path(MEDIACORE), str(sandbox))
     assert (target / "Fx.aex").read_bytes() == b"aex"
     assert (target / "Assets" / "a.bin").read_bytes() == b"bin"
@@ -473,3 +476,364 @@ def test_extractor_command_lines():
 ])
 def test_is_archive(name, expected):
     assert core.is_archive(Path(name)) is expected
+
+# PI-01: generated fixtures only; no installed host, external process or registry.
+
+def outcome_plan(root, *actions):
+    return core.Plan(root / "bundle.zip", root, None,
+                     [core.Step(i, "", [a]) for i, a in enumerate(actions, 1)])
+
+
+def test_pi01_continue_never_changes_external_failure(tmp_path, monkeypatch):
+    import subprocess
+    monkeypatch.setattr(core, "LOG_FILE", tmp_path / "isolated.log")
+    monkeypatch.setattr(core.subprocess, "run", lambda *a, **k: subprocess.CompletedProcess([], 5))
+    root = make(tmp_path / "package", {"setup.exe": b"", "One.aex": b"fixture"})
+    plan = outcome_plan(root, core.Action("run", root / "setup.exe"),
+                        core.Action("copy", root / "One.aex", core.Dest("abs", str(tmp_path / "out"))))
+    ui = RecordingUI()
+    run = core.execute_result(plan, ui, [])
+    assert run.status == "partial" and not run.succeeded
+    assert [(s.status, s.code) for s in run.steps] == [("failed", 5), ("applied", None)]
+    assert run.steps[0].target is None and Path(run.steps[1].target).read_bytes() == b"fixture"
+    assert len([1 for name, _ in ui.calls if name == "ask"]) == 1
+    assert core.RunResult.from_dict(run.to_dict()) == run
+
+
+@pytest.mark.parametrize("ext,code,status", [("exe",0,"needs_review"), ("exe",3010,"failed"),
+    ("msi",1641,"reboot_pending"), ("msi",3010,"reboot_pending"), ("msi",1602,"cancelled")])
+def test_pi01_process_is_not_a_resource(tmp_path, monkeypatch, ext, code, status):
+    import subprocess
+    root = make(tmp_path / "pkg", {"setup." + ext: b""})
+    monkeypatch.setattr(core, "LOG_FILE", tmp_path / "isolated.log")
+    monkeypatch.setattr(core.subprocess, "run", lambda *a, **k: subprocess.CompletedProcess([], code))
+    run = core.execute_result(outcome_plan(root, core.Action("run", root / ("setup." + ext))),
+                              RecordingUI(), [])
+    assert run.status == status and not run.succeeded
+    assert run.steps[0].code == code and run.steps[0].target is None
+
+
+def test_pi01_sandbox_and_manual_are_not_installed(tmp_path, monkeypatch):
+    monkeypatch.setattr(core, "LOG_FILE", tmp_path / "isolated.log")
+    monkeypatch.setattr(core.subprocess, "run", lambda *a, **k: pytest.fail("external process"))
+    root = make(tmp_path / "pkg", {"tool.exe": b"", "settings.reg": b"", "a.aex": b"fixture"})
+    pre = core.Step(0, "Manual setup", [])
+    plan = outcome_plan(root, core.Action("run", root / "tool.exe"), core.Action("reg", root / "settings.reg"),
+                        core.Action("copy", root / "a.aex", core.Dest("abs", str(tmp_path / "real"))))
+    plan.steps = [pre, *plan.steps, core.Step(5, "Manual finish", [])]
+    run = core.execute_result(plan, RecordingUI(), [], str(tmp_path / "sandbox"))
+    assert run.status == "partial" and run.sandbox and not run.succeeded
+    assert [s.status for s in run.steps] == ["needs_review","skipped","skipped","applied","needs_review"]
+    assert run.steps[0].target is None and run.steps[-1].target is None
+    assert Path(run.steps[-2].target).is_relative_to(tmp_path / "sandbox")
+    assert not (tmp_path / "real").exists()
+
+
+def test_pi01_retains_each_selected_root_and_success(tmp_path, monkeypatch):
+    monkeypatch.setattr(core, "LOG_FILE", tmp_path / "isolated.log")
+    root = make(tmp_path / "pkg", {"A.aex": b"fixture"})
+    first, second = tmp_path / "first", tmp_path / "second"
+    make(second, {"Plugins": b"occupied"})
+    plan = outcome_plan(root, core.Action("copy", root / "A.aex", core.Dest("ae", "Plugins")))
+    run = core.execute_result(plan, RecordingUI(False), [first, second])
+    assert run.status == "partial" and run.stopped
+    assert [s.status for s in run.steps] == ["applied", "failed"]
+    assert [s.target for s in run.steps] == [str(p / "Plugins" / "A.aex") for p in (first, second)]
+    assert (first / "Plugins" / "A.aex").read_bytes() == b"fixture"
+
+
+def test_pi01_cli_and_worker_use_the_same_failed_target(tmp_path, monkeypatch, capsys):
+    import io, json, argparse
+    from ae_plugin_installer import cli, gui
+    root = make(tmp_path / "pkg", {"A.aex": b"fixture"})
+    plan = outcome_plan(root, core.Action("copy", root / "A.aex", core.Dest("ae", "Plugins")))
+    monkeypatch.setattr(core, "LOG_FILE", tmp_path / "isolated.log")
+    monkeypatch.setattr(core, "find_ae_installs", lambda: [])
+    monkeypatch.setattr(core, "is_admin", lambda: False)
+    monkeypatch.setattr(core, "extractor_summary", lambda: "fixture")
+    monkeypatch.setattr(core, "extract", lambda *a: None)
+    monkeypatch.setattr(core, "extract_nested", lambda *a: None)
+    monkeypatch.setattr(core, "analyze", lambda *a: plan)
+    monkeypatch.setattr(cli, "collect_archives", lambda *a: [plan.archive])
+    monkeypatch.setattr(cli, "_ae_choice", None)
+    sandbox = str(tmp_path / "fixture")
+    args = argparse.Namespace(sandbox=sandbox, paths=[], ae="2099", yes=True, dry_run=False, ofx=False,
+                              password=None, pause=False)
+    assert cli.run(args) != 0
+    summary = capsys.readouterr().out.split("Итог:")[-1]
+    assert "установлен" not in summary.lower() and "ошиб" in summary.lower()
+    job = {"plans": [plan.to_dict()], "ae_roots": [], "sandbox": sandbox}
+    class Channel(io.StringIO):
+        def __init__(self):
+            super().__init__()
+            self.input = iter([json.dumps(job) + "\n", '{"answer": false}\n'])
+        def readline(self, *a): return next(self.input, "")
+    channel = Channel()
+    class Sock:
+        def makefile(self, *a, **kw): return channel
+        def settimeout(self, *a): pass
+        def close(self): pass
+    monkeypatch.setattr(gui.socket, "create_connection", lambda *a, **kw: Sock())
+    gui.run_worker(42, "fixture")
+    packets = [json.loads(l) for l in channel.getvalue().splitlines()]
+    [done] = [m for m in packets if m.get("t") == "archive_done"]
+    run = core.RunResult.from_dict(done["result"])
+    assert run.status == "failed" and run.steps[0].reason == "no_ae_target"
+    assert not run.steps[0].target and gui.result_key(run) != "installed"
+
+
+def test_pi01_cli_uac_handoff_is_not_install_completion(tmp_path, monkeypatch, capsys):
+    import argparse
+    from ae_plugin_installer import cli
+    args = argparse.Namespace(sandbox=None, paths=[], ae=None, yes=True, dry_run=False, ofx=False,
+                              password=None, pause=False)
+    monkeypatch.setattr(cli, "collect_archives", lambda *a: [tmp_path / "bundle.zip"])
+    monkeypatch.setattr(core, "is_admin", lambda: False)
+    monkeypatch.setattr(cli, "relaunch_as_admin", lambda args: True)
+    assert cli.run(args) != 0
+    assert "результат" in capsys.readouterr().out.lower()
+
+
+def test_pi01_mixed_result_reaches_cli_session_window(tmp_path, monkeypatch, capsys):
+    """Same F01 plan through the CLI and worker wire; no Qt window, elevation or real socket."""
+    import argparse, io, json, subprocess
+    from unittest.mock import Mock
+    from ae_plugin_installer import cli, gui
+    root = make(tmp_path / "pkg", {"setup.exe": b"", "A.aex": b"payload"})
+    plan = outcome_plan(root, core.Action("run", root / "setup.exe"),
+                        core.Action("copy", root / "A.aex", core.Dest("abs", str(tmp_path / "applied"))))
+    monkeypatch.setattr(core, "LOG_FILE", tmp_path / "isolated.log")
+    monkeypatch.setattr(core, "is_admin", lambda: True)
+    monkeypatch.setattr(core, "ae_running", lambda: False)
+    monkeypatch.setattr(core, "subprocess", Mock(run=Mock(return_value=subprocess.CompletedProcess([], 5))))
+    monkeypatch.setattr(core, "extractor_summary", lambda: "fixture")
+    monkeypatch.setattr(core, "extract", lambda *args: None)
+    monkeypatch.setattr(core, "extract_nested", lambda *args: None)
+    monkeypatch.setattr(core, "analyze", lambda *a: plan)
+    monkeypatch.setattr(core, "find_ae_installs", lambda: [])
+    monkeypatch.setattr(cli, "collect_archives", lambda *_: [plan.archive])
+    monkeypatch.setattr("builtins.input", lambda *args: "y")
+    args = argparse.Namespace(sandbox=None, paths=[], ae=None, yes=False, dry_run=False, ofx=False,
+                              password=None, pause=False)
+    assert cli.run(args) == 1
+    assert "Частично выполнено" in capsys.readouterr().out.split("Итог:")[-1]
+
+    class Wire(io.StringIO):
+        def __init__(self, lines):
+            super().__init__()
+            self.lines = iter(lines)
+        def readline(self, *args):
+            return next(self.lines, "")
+        def __iter__(self):
+            return self.lines
+    job = {"plans": [plan.to_dict()], "ae_roots": [], "sandbox": None}
+    outgoing = Wire([json.dumps(job), '{"answer": true}'])
+    worker_sock = Mock()
+    worker_sock.makefile.return_value = outgoing
+    monkeypatch.setattr(gui.socket, "create_connection", lambda *a, **k: worker_sock)
+    assert gui.run_worker(42, "sample") == 1
+    messages = outgoing.getvalue().splitlines()
+    [payload] = [d["result"] for d in map(json.loads, messages) if d["t"] == "archive_done"]
+    assert payload["status"] == "partial"
+    result = core.RunResult.from_dict(payload)
+    assert [(s.status, s.code) for s in result.steps] == [("failed", 5), ("applied", None)]
+
+    # Replay worker output through the real InstallSession reader and window slot.
+    session = Mock(job=job, elevate=False)
+    session.request.emit.side_effect = lambda kind, msg, holder: holder["event"].set()
+    window = Mock(session_ids=[12])
+    entry = gui.Entry(12, plan.archive)
+    window._session_entry.return_value = entry
+    session.archive_finished.emit.side_effect = lambda i, r: gui.MainWindow._on_archive_finished(window, i, r)
+    server = Mock()
+    conn = Mock()
+    conn.makefile.return_value = Wire(messages)
+    server.accept.return_value = (conn, None)
+    server.getsockname.return_value = ("127.0.0.1", 42)
+    monkeypatch.setattr(gui.socket, "socket", lambda *_: server)
+    monkeypatch.setattr(gui.secrets, "token_hex", lambda *_: "sample")
+    monkeypatch.setattr(gui, "launch_worker", lambda *args: None)
+    gui.InstallSession.run(session)
+    session.completed.emit.assert_called_once_with("")
+    assert entry.status == "partial" and entry.last_result == result
+    assert entry.last_result.steps[1].target == str(tmp_path / "applied" / "A.aex")
+
+
+def test_pi01_no_ae_target_stops_before_other_actions(tmp_path, monkeypatch):
+    root = make(tmp_path / "pkg", {"installer.exe": b"", "Only.aex": b""})
+    plan = outcome_plan(root, core.Action("run", root / "installer.exe"),
+                        core.Action("copy", root / "Only.aex", core.Dest("ae", "Plugins")))
+    monkeypatch.setattr(core.subprocess, "run", lambda *a, **kw: pytest.fail("unexpected launch"))
+    run = core.execute_result(plan, RecordingUI(), [])
+    assert run.status == "failed" and run.stopped
+    assert [(s.status, s.reason) for s in run.steps] == [
+        ("skipped","blocked_no_ae_target"), ("failed","no_ae_target")]
+
+@pytest.mark.parametrize("fault", ["decline", "read_error", "preview_error"])
+def test_pi01_batch_refusal_and_unreadable_archive(tmp_path, monkeypatch, capsys, fault):
+    from argparse import Namespace
+    from ae_plugin_installer import cli
+    args = Namespace(sandbox=str(tmp_path/"sandbox"), paths=[], ae=None, yes=False, dry_run=False,
+                     ofx=False, password=None, pause=False)
+    root = make(tmp_path / "pkg", {"A.aex": b"fixture"})
+    plan = outcome_plan(root, core.Action("copy", root / "A.aex", core.Dest("abs", str(tmp_path / "only"))))
+    one, two = tmp_path/"one.zip", tmp_path/"two.zip"
+    monkeypatch.setattr(cli, "collect_archives", lambda *_: [one, two])
+    monkeypatch.setattr(core, "extractor_summary", lambda: "fixture")
+    monkeypatch.setattr(core, "extract", lambda *a: None)
+    monkeypatch.setattr(core, "extract_nested", lambda *a: None)
+    monkeypatch.setattr(core, "find_ae_installs", lambda: [])
+    seen = []
+    def analyze(archive, _):
+        seen.append(archive)
+        if archive == one and fault == "read_error": raise PermissionError("fixture")
+        return core.replace(plan, archive=archive)
+    def preview(p, *args):
+        if p.archive == one and fault == "preview_error": raise PermissionError("fixture")
+    monkeypatch.setattr(core, "analyze", analyze)
+    monkeypatch.setattr(cli, "print_plan", preview)
+    monkeypatch.setattr("builtins.input", lambda *_: "n" if fault=="decline" else "y")
+    assert cli.run(args) != 0
+    assert seen == [one, two]
+    summary = capsys.readouterr().out.split("Итог:")[-1].lower()
+    assert "one.zip" in summary and "two.zip" in summary and "установлен" not in summary
+    sandbox_file = core.sandboxed(tmp_path / "only", args.sandbox) / "A.aex"
+    if fault == "decline":
+        assert "отмен" in summary and not sandbox_file.exists()
+    else:
+        assert "ошиб" in summary and sandbox_file.read_bytes() == b"fixture"
+
+
+PI_TEST_MANIFEST = ('<ExtensionManifest Version="7.0" ExtensionBundleId="org.example.demo" '
+                    'ExtensionBundleVersion="1.0"><ExtensionList><Extension Id="org.example.demo.panel" '
+                    'Version="1.0"/></ExtensionList></ExtensionManifest>')
+
+
+@pytest.mark.parametrize("manifest", [None, "<ExtensionManifest", "<ExtensionManifest/>",
+    PI_TEST_MANIFEST.replace("org.example.demo\"", "Not a bundle identifier\"")])
+def test_pi01_zxp_requires_complete_manifest_before_writes(tmp_path, monkeypatch, manifest):
+    monkeypatch.setattr(core, "LOG_FILE", tmp_path/"log")
+    root = tmp_path / "pkg"
+    root.mkdir()
+    source = root / "panel.zxp"
+    dest = tmp_path / "cep"
+    with zipfile.ZipFile(source, "w") as z:
+        z.writestr("panel.txt", b"demo")
+        if manifest is not None: z.writestr("CSXS/manifest.xml", manifest)
+    plan = outcome_plan(root, core.Action("zxp", source, core.Dest("abs", str(dest))))
+    result = core.execute_result(plan, RecordingUI(), [])
+    assert result.status == "failed" and result.steps[0].reason == "invalid_zxp_manifest"
+    assert not dest.exists()
+
+
+def test_pi01_zxp_runtime_keeps_previous_outcome(tmp_path, monkeypatch):
+    monkeypatch.setattr(core, "LOG_FILE", tmp_path / "test.log")
+    root = make(tmp_path / "pkg", {"first.aex": b"known"})
+    source = root / "panel.zxp"
+    dest = tmp_path / "cep"
+    with zipfile.ZipFile(source, "w") as z:
+        z.writestr("CSXS/manifest.xml", PI_TEST_MANIFEST)
+        z.writestr("panel.txt", b"demo")
+    plan = outcome_plan(root, core.Action("copy", root/"first.aex", core.Dest("abs", str(tmp_path/"applied"))),
+                        core.Action("zxp", source, core.Dest("abs", str(dest))))
+    ok = core.execute_result(plan, RecordingUI(), [])
+    assert ok.succeeded and (dest/"org.example.demo"/"panel.txt").is_file()
+    def extraction_unavailable(*a, **kw): raise RuntimeError("fixture adapter interrupted")
+    monkeypatch.setattr(zipfile.ZipFile, "extractall", extraction_unavailable)
+    result = core.execute_result(plan, RecordingUI(), [])
+    assert result.status == "partial" and not result.succeeded
+    assert [(s.kind, s.status) for s in result.steps] == [("copy","applied"),("zxp","needs_review")]
+    assert result.steps[-1].target == str(dest/"org.example.demo")
+    assert (tmp_path/"applied"/"first.aex").read_bytes() == b"known"
+    from unittest.mock import Mock
+    from ae_plugin_installer import gui
+    import json
+    job = {"plans":[plan.to_dict()], "ae_roots":[], "sandbox":None}
+    channel = Mock()
+    channel.readline.side_effect = [json.dumps(job), '{"answer":true}']
+    sock = Mock()
+    sock.makefile.return_value = channel
+    monkeypatch.setattr(gui.socket, "create_connection", lambda *a, **kw: sock)
+    monkeypatch.setattr(core, "is_admin", lambda: False)
+    assert gui.run_worker(42, "fixture") == 1
+    frames = [json.loads(call.args[0]) for call in channel.write.call_args_list]
+    [packet] = [d["result"] for d in frames if d["t"] == "archive_done"]
+    assert core.RunResult.from_worker_dict(packet, plan, [], None) == result
+
+
+def test_pi01_zxp_output_requires_single_safe_cep_identity(tmp_path):
+    root = make(tmp_path/"pkg", {"fixture.txt": b"1"})
+    src = root/"fixture.zxp"
+    # An ordinary absolute fixture path is not a package ID, even inside this temporary directory.
+    other = tmp_path/"another-uncreated"
+    manifest = PI_TEST_MANIFEST.replace('ExtensionBundleId="org.example.demo"',
+                                        'ExtensionBundleId="' + str(other) + '"')
+    with zipfile.ZipFile(src, "w") as z:
+        z.writestr("CSXS/manifest.xml", manifest)
+    dest = tmp_path/"cep"
+    with zipfile.ZipFile(src) as z, pytest.raises(core.InvalidZxp):
+        core._zxp_target(z, dest)
+    assert not dest.exists() and not other.exists()
+
+
+@pytest.mark.parametrize("mutation", ["type", "ordinal", "kind", "sandbox", "stopped", "missing", "unexpected",
+                                      "duplicate", "wrong_target", "false_success"])
+def test_pi01_packet_must_match_submitted_plan(tmp_path, mutation):
+    root = tmp_path/"pkg"
+    target = tmp_path/"dest"
+    plan = outcome_plan(root, core.Action("copy", root/"one.aex", core.Dest("abs", str(target))))
+    packet = core.RunResult((core.StepResult(0, 0, "copy", core.Outcome.APPLIED, "copied",
+                                             str(target/"one.aex")),)).to_dict()
+    item = packet["steps"][0]
+    if mutation == "type": item["step"] = True
+    elif mutation == "ordinal": item["action"] = 1
+    elif mutation == "kind": item["kind"] = "reg"
+    elif mutation == "sandbox": packet["sandbox"] = True
+    elif mutation == "stopped": packet["stopped"] = True
+    elif mutation == "missing": packet["steps"].clear(); packet["status"]="no_change"
+    elif mutation == "unexpected": packet["extra"] = True
+    elif mutation == "duplicate": packet["steps"].append(item)
+    elif mutation == "wrong_target": item["target"] = str(target/"different.aex")
+    elif mutation == "false_success": item["reason"]="process_failed"
+    with pytest.raises(ValueError):
+        core.RunResult.from_worker_dict(packet, plan, [], None)
+
+@pytest.mark.parametrize("proceed", [False, True])
+def test_pi01_interrupted_mutation_requires_explicit_continuation(tmp_path, monkeypatch, proceed):
+    import json, subprocess
+    from unittest.mock import Mock
+    from ae_plugin_installer import gui
+    root = make(tmp_path / "pkg", {"before.aex": b"before", "after.aex": b"after", "setup.exe": b""})
+    source = root / "panel.zxp"
+    with zipfile.ZipFile(source, "w") as z:
+        z.writestr("CSXS/manifest.xml", PI_TEST_MANIFEST)
+    dest = core.Dest("abs", str(tmp_path / "dest"))
+    plan = outcome_plan(root, core.Action("copy", root/"before.aex", dest),
+                        core.Action("run", root/"setup.exe"), core.Action("zxp", source, dest),
+                        core.Action("copy", root/"after.aex", dest))
+    monkeypatch.setattr(core, "LOG_FILE", tmp_path / "test.log")
+    monkeypatch.setattr(core.subprocess, "run", lambda *a, **k: subprocess.CompletedProcess([], 0))
+    monkeypatch.setattr(core, "is_admin", lambda: False)
+    def interrupted(*args, **kwargs): raise RuntimeError("test unpack interrupted")
+    monkeypatch.setattr(zipfile.ZipFile, "extractall", interrupted)
+    channel, sock = Mock(), Mock()
+    channel.readline.side_effect = [json.dumps({"plans":[plan.to_dict()], "ae_roots":[], "sandbox":None}),
+                                   json.dumps({"answer":proceed})]
+    sock.makefile.return_value = channel
+    monkeypatch.setattr(gui.socket, "create_connection", lambda *a, **k: sock)
+    assert gui.run_worker(42, "fixture") == 1
+    packets = [json.loads(call.args[0]) for call in channel.write.call_args_list]
+    asks = [p for p in packets if p["t"] == "ask"]
+    assert len(asks) == 1 and asks[0]["default"] is False
+    [done] = [p for p in packets if p["t"] == "archive_done"]
+    result = core.RunResult.from_worker_dict(done["result"], plan, [], None)
+    assert result.status == "partial" and result.stopped is (not proceed)
+    assert [(s.status,s.reason) for s in result.steps] == [
+        ("applied","copied"), ("needs_review","external_unverified"),
+        ("needs_review","unpack_interrupted"),
+        ("applied","copied") if proceed else ("skipped","stopped_before_action")]
+    after = tmp_path / "dest" / "after.aex"
+    assert after.exists() is proceed
+    if proceed:
+        assert after.read_bytes() == b"after"
+    assert (tmp_path / "dest" / "before.aex").read_bytes() == b"before"

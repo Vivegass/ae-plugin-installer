@@ -22,20 +22,20 @@ import sys
 import tempfile
 import threading
 from ctypes import wintypes
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from pathlib import Path
 
-from PySide6.QtCore import (QObject, QRectF, QRunnable, QSettings, QSignalBlocker, Qt, QThread,
-                            QThreadPool, Signal)
-from PySide6.QtGui import (QColor, QFont, QIcon, QPainter, QPainterPath, QPalette, QPen,
+from PySide6.QtCore import (QEvent, QObject, QPoint, QRectF, QRunnable, QSettings, QSignalBlocker, Qt, QThread,
+                            QThreadPool, QTimer, QUrl, Signal)
+from PySide6.QtGui import (QColor, QDesktopServices, QFont, QIcon, QPainter, QPainterPath, QPalette, QPen,
                            QPixmap)
 from PySide6.QtWidgets import (QApplication, QCheckBox, QComboBox, QFileDialog, QFrame, QHBoxLayout,
                                QHeaderView, QInputDialog, QLabel, QLineEdit, QMainWindow, QMenu,
                                QMessageBox, QProgressBar, QPushButton, QSplitter,
-                               QStackedWidget, QTextBrowser, QTreeWidget, QTreeWidgetItem,
+                               QStackedWidget, QTabWidget, QTextBrowser, QTreeWidget, QTreeWidgetItem,
                                QVBoxLayout, QWidget)
 
-from . import core
+from . import core, inventory, ui_history, ui_inventory, ui_preview
 
 APP_NAME = "AE Plugin Installer"
 
@@ -126,9 +126,21 @@ STATUS = {
     "waiting": ("В очереди", C["blue"]),
     "installing": ("Установка…", C["blue"]),
     "installed": ("Установлен", C["green"]),
-    "partial": ("С ошибками", C["red"]),
+    "partial": ("Частично выполнено", C["yellow"]),
+    "sandbox_applied": ("Скопировано в песочницу", C["dim"]),
+    **{key: (core.RESULT_LABEL[key], C["red"] if key == "failed" else C["yellow"])
+       for key in ("failed", "cancelled", "needs_review", "skipped", "reboot_pending", "no_change", "planned", "prepared")},
 }
-INSTALLABLE = {"ready", "installed", "partial"}
+INSTALLABLE = {"ready", "installed", "partial", "sandbox_applied", "failed", "cancelled",
+               "needs_review", "skipped", "reboot_pending", "no_change"}
+
+
+def result_key(result: core.RunResult) -> str:
+    if result.status == "applied":
+        return "sandbox_applied" if result.sandbox else "installed"
+    return result.status
+
+
 HOST_TITLES = {"ae": "After Effects / Premiere", "ofx": "OFX — DaVinci Resolve, Vegas, Nuke…"}
 
 
@@ -388,22 +400,25 @@ def run_worker(port, token):
         if job.get("sandbox"):
             core.set_log_file(Path(job["sandbox"]) / "install_log.txt")
         roots = [Path(p) for p in job["ae_roots"]]
+        all_applied = bool(job["plans"])
         for i, pd in enumerate(job["plans"]):
             ui._send(t="archive_start", i=i)
             try:
-                ok = core.execute(core.Plan.from_dict(pd), ui, roots, job.get("sandbox"))
+                result = core.execute_result(core.Plan.from_dict(pd), ui, roots, job.get("sandbox"))
             except ConnectionError:
                 raise
             except Exception as e:
                 ui.error(f"сбой установки: {e}")
-                ok = False
-            ui._send(t="archive_done", i=i, ok=ok)
+                result = core.RunResult((core.StepResult(-1, None, "worker", core.Outcome.NEEDS_REVIEW,
+                                                         "worker_exception"),), True, bool(job.get("sandbox")))
+            all_applied &= result.succeeded
+            ui._send(t="archive_done", i=i, result=result.to_dict())
         ui._send(t="done")
     except (ConnectionError, OSError, ValueError):
         return 1
     finally:
         sock.close()
-    return 0
+    return 0 if all_applied else 1
 
 
 # ---------------------------------------------------------------- background jobs
@@ -418,6 +433,7 @@ class Entry:
     error: str = ""
     password: str | None = None
     is_folder: bool = False
+    last_result: core.RunResult | None = None
 
 
 class AnalyzeSignals(QObject):
@@ -450,17 +466,53 @@ class AnalyzeTask(QRunnable):
         self.signals.done.emit(self.entry_id, plan, str(tmp) if tmp else "")
 
 
+class _InstallAuditGate:
+    """Parent-owned finite writer lifetime. No Qt objects, worker paths or commands."""
+    def __init__(self):
+        self._condition = threading.Condition()
+        self._retired = self._busy = False
+
+    def retire(self, *_):
+        # Do not wait on a worker/UAC prompt. Only a bounded SQLite call that
+        # needs no Qt event (including completion delivery) can be in flight.
+        with self._condition:
+            self._retired = True
+            self._condition.wait_for(lambda: not self._busy)
+
+    def report(self, plan, outcome, roots, operation_id, observation=None):
+        with self._condition:
+            if self._retired or self._busy:
+                return "skipped"
+            self._busy = True
+        try:
+            from .install_audit import AuditResult, record_completed
+            kwargs = {"copy_observation": observation} if observation is not None else {}
+            reply = record_completed(plan, outcome, roots, None, request_id=operation_id, **kwargs)
+            return reply.status if type(reply) is AuditResult else "not_recorded"
+        except Exception:
+            return "not_recorded"
+        finally:
+            with self._condition:
+                self._busy = False
+                self._condition.notify_all()
+
+
 class InstallSession(QThread):
     message = Signal(str, object)
     archive_started = Signal(int)
-    archive_finished = Signal(int, bool)
+    archive_finished = Signal(int, object)
+    history_committed = Signal()
     request = Signal(str, str, object)   # "ask"/"manual", текст, {"event", "answer", "default"}
     completed = Signal(str)              # пустая строка — успех, иначе текст ошибки
 
     def __init__(self, plans, ae_roots, sandbox, elevate):
         super().__init__()
+        self._extracted_roots = ()  # parent-only: never supplied by the worker
         self.job = {"plans": plans, "ae_roots": ae_roots, "sandbox": sandbox}
         self.elevate = elevate
+        self._install_audit = None
+        self._history_commit_durable = False
+        self._legacy_unconfirmed = sandbox is None
 
     def run(self):
         srv = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
@@ -470,6 +522,7 @@ class InstallSession(QThread):
         token = secrets.token_hex(16)
         handle = None
         conn = None
+        error = ""
         try:
             handle = launch_worker(srv.getsockname()[1], token, self.elevate)
             while conn is None:
@@ -483,40 +536,76 @@ class InstallSession(QThread):
             hello = json.loads(f.readline() or "{}")
             if hello.get("token") != token:
                 raise RuntimeError("неизвестный процесс подключился к установщику")
-            f.write(json.dumps(self.job, ensure_ascii=False) + "\n")
+            # Parse the very same immutable wire image that we send. A queued
+            # entry may change after submission; never look it up for auditing.
+            wire = json.dumps(self.job, ensure_ascii=False)
+            sent = json.loads(wire)
+            submitted = [core.Plan.from_dict(pd) for pd in sent["plans"]]
+            roots = tuple(Path(p) for p in sent["ae_roots"])
+            # This TCP nonce is only a rendezvous hint, not the retained OS process identity.
+            # No observation, SQLite writer, recovery/owner claim or history refresh may
+            # consume legacy worker replies (even a structurally valid "done").
+            if sent["sandbox"] is None:
+                self.message.emit("warn", {"msg": 'Журнал Pi (SQLite) не обновляется: ответ установщика по старому каналу не подтверждён. Текстовый журнал установки работает как прежде.'})
+            f.write(wire + "\n")
             f.flush()
             finished = False
+            received = set()
+            active = None
             for line in f:
                 m = json.loads(line)
                 t = m.get("t")
                 if t in ("ask", "manual"):
                     holder = {"event": threading.Event(), "answer": m.get("default", True)}
-                    self.request.emit(t, m.get("msg", ""), holder)
+                    prompt = m.get("msg", "")
+                    if sent["sandbox"] is None:
+                        prompt = 'Pi: По сообщению установщика (не подтверждено): ' + str(prompt)
+                    self.request.emit(t, prompt, holder)
                     holder["event"].wait()
                     f.write(json.dumps({"answer": holder["answer"]}) + "\n")
                     f.flush()
                 elif t == "archive_start":
-                    self.archive_started.emit(m["i"])
+                    i = m["i"]
+                    if type(i) is not int or active is not None or i != len(received) or i >= len(submitted):
+                        raise ValueError("Некорректный номер начала установки")
+                    active = i
+                    self.archive_started.emit(i)
                 elif t == "archive_done":
-                    self.archive_finished.emit(m["i"], bool(m["ok"]))
+                    i = m["i"]
+                    if type(i) is not int or active is None or i != active or i in received:
+                        raise ValueError("Некорректный номер результата установки")
+                    result = core.RunResult.from_worker_dict(m["result"], submitted[i], roots, sent["sandbox"])
+                    received.add(i)
+                    active = None
+                    self.archive_finished.emit(i, result)  # worker-reported, not a confirmed installation
                 elif t == "done":
                     finished = True
                     break
+                elif sent["sandbox"] is None:
+                    # The worker does not choose a trustworthy UI severity. Do not
+                    # relay any legacy "ok" as green or novel tags as local events.
+                    prefix = 'Pi: По сообщению установщика (не подтверждено): '
+                    if t in ("ok", "info", "step", "warn", "error") and type(m.get("msg")) is str:
+                        self.message.emit("warn", {"msg": prefix + m["msg"]})
+                    elif t == "remaining" and type(m.get("items")) is list:
+                        for item in m["items"]:
+                            if type(item) is str:
+                                self.message.emit("warn", {"msg": prefix + item})
                 else:
                     self.message.emit(t, m)
-            if not finished:
+            if not finished or active is not None or len(received) != len(submitted):
                 raise RuntimeError("процесс установки неожиданно прервался")
-            self.completed.emit("")
         except OSError as e:
-            self.completed.emit(e.strerror or str(e))
+            error = e.strerror or str(e)
         except Exception as e:
-            self.completed.emit(str(e))
+            error = str(e)
         finally:
             if conn:
                 conn.close()
             srv.close()
             if handle:
                 ctypes.windll.kernel32.CloseHandle(wintypes.HANDLE(handle))
+        self.completed.emit(error)
 
 
 # ---------------------------------------------------------------- widgets
@@ -599,8 +688,186 @@ def no_drops(w):
 
 # ---------------------------------------------------------------- main window
 
+class _SnapshotFeed:
+    """The history worker receives this plain callable, never a QWidget or a locator."""
+    _blank = inventory.InventorySnapshot("not-scanned", (), (), (), (), (), True)
+    def __init__(self):
+        self._lock = threading.Lock()
+        self._latest = self._blank
+
+    def publish(self, snapshot):
+        with self._lock:
+            self._latest = snapshot if snapshot is not None else self._blank
+
+    def get(self):
+        with self._lock:
+            return self._latest
+
+
+def _journal_location(path):
+    # Local display data only; never interpret a label as a path or a command.
+    return "".join(ch if ch.isprintable() else f"\\u{ord(ch):04x}" for ch in str(path))
+
+
+class _InventoryContextMenu(QMenu):
+    blockedDeleteRequested = Signal()
+
+    def mouseReleaseEvent(self, event):
+        action = self.actionAt(event.position().toPoint())
+        if (event.button() == Qt.MouseButton.LeftButton and action is not None
+                and action.objectName() == "InventoryContextDelete" and not action.isEnabled()):
+            # A disabled action remains disabled. Report the explicit click only.
+            self.blockedDeleteRequested.emit()
+        super().mouseReleaseEvent(event)
+
+
+class _WorkspaceInventory(ui_inventory.InventoryPane):
+    # GUI-thread signal only. Never publish from the provider thread, where
+    # a cancelled generation might subsequently finish after a host change.
+    accepted = Signal(object)
+    removalLog = Signal(str, str)
+    host_hint = ""
+
+    def selected_removal_paths(self):
+        rows = [self._leaves[key][1] for key in self._selected if key in self._leaves]
+        names = sorted(_journal_location(row.location) for row in rows)
+        lines = names[:64]
+        if len(names) > 64:
+            lines.append(f"Ещё объектов: {len(names)-64}.")
+        return "\n".join(lines) or "(нет текущего выбора)"
+
+    def _preview_note(self, kind, paths, report=None, *, cancelled=False):
+        scope = "Проверка выбранных файлов" if kind == "artifact" else "Проверка зарегистрированного продукта"
+        if cancelled:
+            self.removalLog.emit("warn", f"{scope}: отменена, выбор или список изменился. Удаление не запускалось.\n{paths}")
+        elif type(report) is not ui_preview.Report:
+            self.removalLog.emit("warn", f"{scope}: не удалось получить проверенный предпросмотр. Удаление не запускалось.\n{paths}")
+        elif report.blocker:
+            self.removalLog.emit("warn", f"{scope}: {str(report.blocker)[:1000]} Только предпросмотр; удаление не запускалось.\n{paths}")
+        else:
+            excluded = [str(x.text)[:600] for x in report.items if not x.included]
+            counts = f"Проверено: {len(report.items)}, не подтверждено: {len(excluded)}."
+            detail = "\n".join(excluded[:8])
+            if len(excluded) > 8:
+                detail += f"\nЕщё неподтверждённых объектов: {len(excluded)-8}."
+            self.removalLog.emit("warn" if excluded else "info", f"{scope}: {counts} Только предпросмотр; удаление не запускалось.\n{paths}"
+                                 + ("\nПричины:\n"+detail if detail else ""))
+
+    def _request_preview(self, kind):
+        request, expected = self._pending_menu.get(kind, (None, None))
+        native = self._native_factory is not None
+        scope = "Проверка файлов" if kind == "artifact" else "Проверка продукта"
+        if request is None or request != self._preview_request(kind):
+            self.removalLog.emit("warn", f"{scope}: выбор изменился или запрос недоступен; исходный список недоступен. Удаление не запускалось.")
+            return super()._request_preview(kind)
+        if native and (expected is not self._native_factory or self._saved_snapshot is None):
+            self.removalLog.emit("warn", f"{scope}: список или источник изменился; исходный список недоступен. Удаление не запускалось.")
+            return super()._request_preview(kind)
+        if not native and expected != getattr(self._preview_provider, "context", None):
+            self.removalLog.emit("warn", f"{scope}: источник изменился; исходный список недоступен. Удаление не запускалось.")
+            return super()._request_preview(kind)
+        paths = self.selected_removal_paths()
+        rows = [self._leaves[key][1] for key in self._selected if key in self._leaves]
+        reason = ""
+        if self._aex_prepare is None and any(row.kind == "aex" for row in rows):
+            reason = " Для выбранных AEX в Pi нет проверенного способа удаления."
+        self.removalLog.emit("info", f"{scope}: запрошен только предпросмотр.{reason} Удаление не запускалось.\n{paths}")
+        if native:
+            self._journal_preview = (request, paths)
+        super()._request_preview(kind)
+        if not native:
+            report = self.last_preview
+            self._preview_note(kind, paths, report if type(report) is ui_preview.Report and report.request == request else None)
+        elif not self._native_jobs and self._native_pending is None:
+            self._journal_preview = None
+            self._preview_note(kind, paths)
+
+    def _cancel_native(self):
+        pending = getattr(self, "_journal_preview", None)
+        self._journal_preview = None
+        super()._cancel_native()
+        if pending is not None:
+            request, paths = pending
+            self._preview_note(request.kind, paths, cancelled=True)
+
+    def _collect_native(self):
+        super()._collect_native()
+        pending = getattr(self, "_journal_preview", None)
+        if pending is None:
+            return
+        request, paths = pending
+        report = self.last_preview
+        if type(report) is ui_preview.Report and report.request == request:
+            self._journal_preview = None
+            self._preview_note(request.kind, paths, report)
+        elif (request.view not in self._native_jobs
+              and (self._native_pending is None or self._native_pending[1] != request)):
+            self._journal_preview = None
+            self._preview_note(request.kind, paths)
+
+    def invalidate(self):
+        self.host_hint = ""
+        super().invalidate()
+        self.accepted.emit(None)
+
+    def show_snapshot(self, snapshot):
+        super().show_snapshot(snapshot)
+        if not snapshot.cancelled:
+            self.accepted.emit(snapshot)
+
+    def _cancel_saved(self):
+        super()._cancel_saved()
+        if self.host_hint:
+            self.saved_status.setText(self.host_hint)
+            self.saved_status.show()
+
+
+def _history_sqlite_ready():
+    import sqlite3
+    return all(callable(getattr(sqlite3.Connection, name, None))
+               for name in ("serialize", "deserialize", "setlimit"))
+
+
+def _sandbox_directory(value):
+    """Validate an explicit GUI sandbox; invalid input must never mean production."""
+    if not isinstance(value, (str, Path)):
+        raise ValueError("--sandbox requires a local directory")
+    name = str(value)
+    if not name.strip() or name.startswith("-") or any(ord(c) < 32 for c in name):
+        raise ValueError("--sandbox requires a local directory")
+    path = Path(name)
+    if not path.name or ".." in path.parts:
+        raise ValueError("--sandbox requires a named directory")
+    if os.name == "nt":
+        # Reject UNC/device roots before any filesystem lookup. Drive-relative
+        # and root-relative spellings implicitly depend on the process drive.
+        if (path.drive.startswith("\\\\") or (path.drive or path.root) and not path.is_absolute()):
+            raise ValueError("--sandbox requires a local directory")
+        parts = path.parts[1:] if path.anchor else path.parts
+        if any(Path(part).is_reserved() or part.endswith((" ", "."))
+               or any(c in '<>:"|?*' for c in part) for part in parts):
+            raise ValueError("--sandbox requires a valid directory name")
+    path = path.absolute()
+    try:
+        # A new fixture directory is allowed; an existing file is not. Never
+        # create directories just to parse the command line.
+        if path.exists() and not path.is_dir():
+            raise ValueError("--sandbox is not a directory")
+    except OSError as exc:
+        raise ValueError("--sandbox directory is unavailable") from exc
+    return str(path)
+
+
 class MainWindow(QMainWindow):
-    def __init__(self, paths, sandbox=None):
+    def __init__(self, paths, sandbox=None, *, inventory_provider=None, history_sources=None,
+                 aex_catalog_fixture=None, aex_catalog_root=None):
+        if aex_catalog_fixture is not None or aex_catalog_root is not None:
+            from . import ui_aex_catalog as K
+            if (type(aex_catalog_fixture) is not K.FixturePort or not callable(inventory_provider)
+                    or type(aex_catalog_root) is not type(Path()) or not aex_catalog_root.is_absolute()):
+                raise TypeError("explicit isolated catalog fixture and scope required")
+        if sandbox is not None:
+            sandbox = _sandbox_directory(sandbox)
         super().__init__()
         self.sandbox = sandbox
         self.settings = QSettings("vvvkt", "AE Plugin Installer")
@@ -636,8 +903,133 @@ class MainWindow(QMainWindow):
         hsplit.addWidget(self._build_archives_panel())
         hsplit.addWidget(self._build_plan_panel())
         hsplit.setSizes([420, 760])
-        vsplit.addWidget(hsplit)
+        self.workspace_tabs = QTabWidget()
+        self.workspace_tabs.setObjectName("WorkspaceTabs")
+        self.workspace_tabs.setStyleSheet(ui_inventory.STYLES)
+        self.workspace_tabs.addTab(hsplit, "Установка")
+        # A supplied source is an isolated/test workspace: never silently add
+        # real profile readers next to it, even when the caller supplied no sandbox.
+        original_inventory, original_history = inventory_provider, history_sources
+        live = (sys.platform == "win32" and sandbox is None and
+                inventory_provider is None and history_sources is None)
+        self._snapshot_feed = _SnapshotFeed()
+        self._display_host_id = None
+        display_provider = native_preview = None
+        self._install_audit = None
+        self._requested_history = False
+        no_sqlite = False
+        if live:
+            from .removal_impact import PreparedImpact
+            native_preview = PreparedImpact  # reusable class; no I/O until explicit preview
+            from .native_ae_scope import open_registered_display, registered_host_id
+            display_provider, self._display_host_id = open_registered_display, registered_host_id
+            # Neither constructing the store nor connecting signals opens a DB or reads a log.
+            if _history_sqlite_ready():
+                self._install_audit = _InstallAuditGate()
+                self.destroyed.connect(self._install_audit.retire)
+                QApplication.instance().aboutToQuit.connect(self._retire_install_audit)
+                from .native_user_import import current_user_history
+                tmp_sources = current_user_history().readers(self._snapshot_feed.get)
+                history_sources = replace(tmp_sources, import_slot=ui_history.NativeTxtImporter())
+            else:
+                no_sqlite = True
+        elif history_sources is not None:
+            # Injected workspaces may share pure readers and the fixture writer.
+            # Only the fixed production path above may attach a native writer.
+            if type(history_sources) is not ui_history.HistorySources:
+                raise TypeError("expected HistorySources")
+            if type(history_sources.import_slot) is not ui_history.FixtureTxtImporter:
+                history_sources = replace(history_sources, import_slot=None)
+        if inventory_provider is None and live:
+            def inventory_provider(cancelled):
+                return inventory.scan(inventory.windows_roots(), cancelled=cancelled)
+        self.inventory_pane = _WorkspaceInventory(inventory_provider, saved_display_provider=display_provider,
+                                                  native_preview_factory=native_preview)
+        self.workspace_tabs.addTab(self.inventory_pane, "Установлено")
+        self.history_pane = ui_history.HistoryPane(history_sources, open_old_txt=self.open_log_file)
+        self._cep_actions = None
+        self._key_actions = None
+        self._registered_picker = None
+        self._origin_panel = None
+        self._aex_ctrl = self._aex_context = self._aex_panel = None
+        self._aex_closing = self._aex_expiring = self._aex_reconcile_pending = False
+        self._aex_sent_generation = None
+        ordinary = live and not core.is_admin()
+        self._single_dialog = None
+        self._private_aex = None
+        self._machine_catalog = None
+        if ordinary and getattr(sys, "frozen", False):
+            from . import single_aex, private_aex, machine_catalog
+            self._private_aex = private_aex.enrolled()
+            if self._private_aex is None:
+                self._machine_catalog = machine_catalog.bundled()
+            if self._private_aex or self._machine_catalog:
+                programs = self.inventory_pane.registered_programs
+                layout = programs.parentWidget().layout()
+                receipts = QPushButton("Карантин…" if self._machine_catalog else
+                                       "Вернуть CEP…" if self._private_aex.panel else "Вернуть AEX…")
+                receipts.clicked.connect(lambda: self._private_open("receipts", self._private_claim("receipts")))
+                layout.insertWidget(layout.indexOf(programs), receipts)
+            if not self._machine_catalog and single_aex.installed():
+                programs = self.inventory_pane.registered_programs
+                layout = programs.parentWidget().layout()
+                qa = QPushButton("Системный тест AEX…")
+                qa.setToolTip("Изолированный маркер Pi в Program Files. Без изменений в Adobe.")
+                qa.clicked.connect(self._open_single_test)
+                layout.insertWidget(layout.indexOf(programs), qa)
+        if ordinary and not no_sqlite:
+            from .ui_install_origin import FILTER_TIP, OriginPanel
+            p = self.inventory_pane
+            self._origin_panel = OriginPanel.for_window(parent=p, context=lambda:(p._saved_snapshot, p._saved_host),
+                sandbox=sandbox, supplied_inventory_provider=original_inventory, supplied_history_sources=original_history)
+            p.bind_origin(self._origin_panel, self._origin_wanted_host, FILTER_TIP)
+        else:
+            self.inventory_pane.mark_origin_unavailable()
+        if ordinary:
+            from .ui_cep_mutation import CepActions, selected_cep
+            p = self.inventory_pane
+            self._cep_actions = CepActions(self, current_selection=self._current_cep_selection)
+            p.bind_native_entries(selected_cep, self._open_selected_cep, self._open_registered_picker)
+            self.history_pane.bind_cep_history(self._open_cep_history)
+            self._cep_actions.refreshNeeded.connect(self._cep_result_changed)
+            self._cep_actions.outcome.connect(self._log_cep_outcome)
+            self.workspace_tabs.currentChanged.connect(p.expire_cep_context)
+            from .ui_ae_key_mutation import SavedKeyActions, selected_key
+            from .saved_effect_key_preview import _choose as observed_key
+            self._key_actions = SavedKeyActions(self, current_selection=self._current_saved_key)
+            p.bind_saved_actions(selected_key, observed_key, self._open_saved_key)
+            self.workspace_tabs.currentChanged.connect(p.expire_key_context)
+            self.history_pane.bind_key_history(self._open_saved_history)
+            self._key_actions.outcome.connect(lambda note: self.log("info", note))
+            self._key_actions.refreshNeeded.connect(self._saved_key_changed)
+        if aex_catalog_fixture is not None:
+            self._bind_catalog_fixture(aex_catalog_fixture, aex_catalog_root)
+        elif self._machine_catalog is not None:
+            self.inventory_pane.bind_aex_catalog(self._private_claim, self._private_open, private=True, machine=True)
+        elif self._private_aex is not None:
+            self.inventory_pane.bind_aex_catalog(self._private_claim, self._private_open, private=True,
+                                                 panel_profile=self._private_aex.panel)
+        elif ordinary:
+            # Expose an honest unavailable action, not an implied native provider.
+            self.inventory_pane.bind_aex_catalog()
+        self.history_pane.reload.clicked.connect(self._mark_history_requested)
+        if no_sqlite:
+            self.history_pane.status.setText("В этой сборке Python не хватает функций SQLite для истории. "
+                                            "Список плагинов и старый TXT по-прежнему доступны.")
+        self._inventory_menu_epoch = 0
+        self.updates = None
+        self._manual_aex = None
+        self._inventory_popup = None
+        self.inventory_pane.contextMenuRequested.connect(self._show_inventory_context_menu)
+        for signal in (self.inventory_pane.aexContextChanged, self.workspace_tabs.currentChanged,
+                       self.inventory_pane.tree.itemExpanded, self.inventory_pane.tree.itemCollapsed,
+                       self.inventory_pane.tree.bulk_structure_changed, self.ae_combo.currentIndexChanged):
+            signal.connect(self._expire_inventory_menu)
+        self.inventory_pane.accepted.connect(self._accepted_inventory)
+        self.workspace_tabs.addTab(self.history_pane, "История")
+        vsplit.addWidget(self.workspace_tabs)
         vsplit.addWidget(self._build_log_panel())
+        self.inventory_pane.removalLog.connect(self.log)
         vsplit.setSizes([520, 200])
         wl.addWidget(vsplit)
         root.addWidget(work, 1)
@@ -698,6 +1090,7 @@ class MainWindow(QMainWindow):
     def _refresh_ae_combo(self):
         saved = self.settings.value("ae_folder", "", type=str)
         custom = core.ae_install_root(Path(saved)) if saved else None
+        self._manual_ae_scope = custom is not None
         with QSignalBlocker(self.ae_combo):
             self.ae_combo.clear()
             if custom:
@@ -712,12 +1105,52 @@ class MainWindow(QMainWindow):
                     self.ae_combo.addItem("After Effects не найден", [])
         self.ae_auto_action.setEnabled(bool(saved))
         self._update_ae_tooltip()
+        self._reset_inventory_host()  # QSignalBlocker suppressed currentIndexChanged above
+
+    def _reset_inventory_host(self):
+        pane = getattr(self, "inventory_pane", None)
+        if pane is not None:
+            pane.invalidate()
+
+    def _origin_wanted_host(self):
+        roots = self.ae_roots()
+        if self._manual_ae_scope or len(roots) != 1 or self._display_host_id is None:
+            return None
+        return self._display_host_id(roots[0])
+
+    def _accepted_inventory(self, snapshot):
+        self._snapshot_feed.publish(snapshot)
+        self.history_pane.workspace_revision(snapshot.revision if snapshot is not None else None)
+        pane = self.inventory_pane
+        if snapshot is None or self._display_host_id is None:
+            pane.set_saved_host(None)
+            return
+        roots = self.ae_roots()
+        matches = [h for h in snapshot.ae_hosts if len(roots) == 1 and h == roots[0]]
+        host = None
+        if self._manual_ae_scope:
+            hint = "Для вручную выбранной папки флаги недоступны. Верните автопоиск AE."
+        elif len(roots) != 1:
+            hint = "Для чтения флагов выберите одну версию After Effects."
+        elif len(matches) != 1:
+            hint = "Выбранная установка AE не подтверждена при сканировании."
+        else:
+            hint = ""
+            # The GUI merely correlates a row. W0c rechecks the OS registration,
+            # exact edition/build, current profile and native handles on the worker.
+            host = self._display_host_id(matches[0])
+        pane.host_hint = hint
+        pane.set_saved_host(host)
+        if hint or snapshot.entries:
+            pane.saved_status.setText(hint or "Выберите AEX или нажмите «Обновить», чтобы прочитать флаги видимых строк.")
+            pane.saved_status.show()
 
     def _update_ae_tooltip(self):
         self.ae_combo.setToolTip("\n".join(str(p) for p in self.ae_roots()))
 
     def _on_ae_changed(self):
         self._update_ae_tooltip()
+        self._reset_inventory_host()
         self.render_plan()
 
     def _browse_ae_folder(self):
@@ -879,7 +1312,7 @@ class MainWindow(QMainWindow):
         h.addStretch()
         log_btn = QPushButton("Журнал установок")
         log_btn.setObjectName("Flat")
-        log_btn.clicked.connect(self.open_log_file)
+        log_btn.clicked.connect(lambda: self.workspace_tabs.setCurrentIndex(2))
         h.addWidget(log_btn)
         return bar
 
@@ -915,6 +1348,7 @@ class MainWindow(QMainWindow):
         self._set_drag(False)
         paths = self._local_paths(e)
         if paths:
+            self.workspace_tabs.setCurrentIndex(0)
             e.acceptProposedAction()
             self.add_paths(paths)
 
@@ -1232,8 +1666,14 @@ class MainWindow(QMainWindow):
         hosts = self.hosts()
         # без включённых OFX-плагинов OFX-часть плана в установку не уходит
         entries = [e for e in entries if e.plan and e.plan.only(hosts).actions]
-        if self.session or not entries:
+        if (self.session or not entries or
+                self._cep_actions is not None and self._cep_actions.dialog is not None):
             return
+        if self._aex_ctrl is not None:
+            from . import ui_aex_catalog as K
+            if self._aex_ctrl.phase is K.Phase.SENT:
+                return
+            self._expire_catalog()
         plans = [e.plan.only(hosts) for e in entries]
         roots = self.ae_roots()
         if any(a.dest and a.dest.kind == "ae" for p in plans for a in p.actions):
@@ -1262,6 +1702,8 @@ class MainWindow(QMainWindow):
 
         s = self.session = InstallSession([p.to_dict() for p in plans], [str(r) for r in roots],
                                           self.sandbox, elevate)
+        s._extracted_roots = tuple(e.tmp if not e.is_folder else None for e in entries)
+        s._install_audit = self._install_audit
         s.message.connect(self._on_message)
         s.archive_started.connect(self._on_archive_started)
         s.archive_finished.connect(self._on_archive_finished)
@@ -1270,6 +1712,570 @@ class MainWindow(QMainWindow):
         self._refresh_buttons()
         s.start()
 
+    def _bind_catalog_fixture(self, fixture, root):
+        from . import ui_aex_catalog as K
+        p = self.inventory_pane
+        window = self
+        class Current(K.PaneContext):
+            def context(self):
+                if (window._aex_closing or window._aex_reconcile_pending or p.running or window.workspace_tabs.currentWidget() is not p
+                    or window._cep_actions is not None and window._cep_actions.dialog is not None
+                    or window._registered_picker is not None):
+                    return None
+                return super().context()
+        context = Current(self, p, self.workspace_tabs, self.ae_combo, str(root))
+        self._aex_context = context
+        self._aex_ctrl = K.Controller(context, fixture, self)
+        panel = self._aex_panel = K.ReviewPanel(self._aex_ctrl)
+        self._aex_visual_text = (panel.body.text(), panel.path.text())
+        panel.body.setTextInteractionFlags(Qt.TextInteractionFlag.TextSelectableByMouse |
+                                            Qt.TextInteractionFlag.TextSelectableByKeyboard)
+        self._aex_fit_timer = QTimer(self)
+        self._aex_fit_timer.setSingleShot(True)
+        self._aex_fit_timer.timeout.connect(self._fit_catalog_labels)
+        panel.body.installEventFilter(self)
+        panel.path.installEventFilter(self)
+        p.bind_aex_catalog(self._catalog_claim, self._open_catalog, panel)
+        self._aex_ctrl.changed.connect(self._catalog_state_changed)
+        # Reconciliation can be signaled synchronously while a tree/filter is
+        # rendering. Do not invalidate the inventory within that stack frame.
+        self._aex_ctrl.refreshNeeded.connect(self._catalog_result_changed, Qt.ConnectionType.QueuedConnection)
+        p.aexContextChanged.connect(self._expire_catalog)
+        for signal in (self.workspace_tabs.currentChanged, self.ae_combo.currentIndexChanged,
+                       p.tree.itemExpanded, p.tree.itemCollapsed, p.tree.bulk_structure_changed):
+            signal.connect(self._expire_catalog)
+
+    def _catalog_claim(self, mode):
+        from . import ui_aex_catalog as K
+        c = self._aex_ctrl
+        if (c is None or self._aex_closing or self._aex_reconcile_pending or c.phase not in
+                (K.Phase.IDLE, K.Phase.UNCERTAIN, K.Phase.INSPECTED, K.Phase.DONE)):
+            return None
+        if mode == "put":
+            if c.ledger.pending is not None:
+                return None
+            selection = self._aex_context()
+            context = self._aex_context.context()
+            return (context, selection, c.ledger.generation) if context is not None and selection is not None else None
+        if mode == "receipts" and (c.ledger.pending is None or c.ledger.uncertain):
+            context = self._aex_context.context()
+            return (context, None, c.ledger.generation) if context is not None else None
+        return None
+
+    def _open_catalog(self, mode, claim):
+        if claim is None or self._catalog_claim(mode) != claim:
+            return
+        c = self._aex_ctrl
+        accepted = c.preview() if mode == "put" else c.inspect_receipts()
+        if accepted:
+            self.inventory_pane.show_aex_review(True)
+
+    def _expire_catalog(self, *_):
+        if self._aex_ctrl is None or self._aex_closing or self._aex_expiring:
+            return
+        self._aex_expiring = True
+        try:
+            self._aex_context.invalidate()
+            self.inventory_pane.expire_aex_menu()
+            self._aex_ctrl.cancel()
+            self.inventory_pane.show_aex_review(False)
+            self.inventory_pane._update_preview_actions()
+        finally:
+            self._aex_expiring = False
+
+    def _catalog_state_changed(self):
+        if self._aex_closing:
+            return
+        from . import ui_aex_catalog as K
+        c = self._aex_ctrl
+        # ReviewPanel has just rendered the exact frozen offer. Keep the
+        # original strings independent of layout-only wrapping. All facts
+        # remain selectable, the digest tooltip stays exact, and every effect
+        # gets its complete name as a tooltip when a row is narrower.
+        body = self._aex_panel.body
+        path = self._aex_panel.path
+        raw_path = path.toolTip()
+        self._aex_visual_text = (body.text(), path.text().splitlines()[0]+"\n"+raw_path if raw_path else "")
+        body.setAccessibleName(self._aex_visual_text[0])
+        path.setAccessibleName(self._aex_visual_text[1])
+        for i in range(self._aex_panel.effects.count()):
+            item = self._aex_panel.effects.item(i)
+            item.setToolTip(item.text())
+        self._fit_catalog_labels()
+        self._aex_fit_timer.start(0)
+        if c.phase is K.Phase.SENT:
+            self._aex_sent_generation = c.ledger.generation
+        elif c.phase in (K.Phase.DONE, K.Phase.UNCERTAIN) and self._aex_sent_generation is not None:
+            self._aex_sent_generation = None
+            self._aex_reconcile_pending = True
+        self.inventory_pane._update_preview_actions()
+
+    def _fit_catalog_labels(self):
+        if self._aex_closing or self._aex_panel is None:
+            return
+        self.inventory_pane.fit_aex_review_width()
+        for label, raw in zip((self._aex_panel.body, self._aex_panel.path), self._aex_visual_text):
+            if not raw:
+                label.setMinimumHeight(0)
+                continue
+            # QLabel's wordWrap alone does not break legal unspaced strings:
+            # use the actual, current content width, not a character limit.
+            width = label.contentsRect().width() - 2*label.margin() - max(0, label.indent()) - 4
+            if width <= 12 or not label.isVisible():
+                continue
+            font = label.fontMetrics()
+            lines = []
+            for line in raw.split("\n"):
+                part = ""
+                for char in line:
+                    if part and font.horizontalAdvance(part+char) > width:
+                        lines.append(part)
+                        part = char
+                    else:
+                        part += char
+                lines.append(part)
+            wrapped = "\n".join(lines)
+            if label.text() != wrapped:
+                label.setText(wrapped)
+            wanted = max(label.heightForWidth(label.width()), font.lineSpacing()*len(lines)+4)
+            if label.minimumHeight() != wanted:
+                label.setMinimumHeight(wanted)
+
+    def eventFilter(self, obj, event):
+        panel = getattr(self, "_aex_panel", None)
+        timer = getattr(self, "_aex_fit_timer", None)
+        if (panel is not None and timer is not None
+                and (obj is panel.body or obj is panel.path)
+                and event.type() in (QEvent.Type.Resize, QEvent.Type.Show, QEvent.Type.FontChange,
+                                     QEvent.Type.StyleChange)):
+            # Defer until the splitter/scroll-area layout assigned the actual
+            # width. Height-only events converge without changing consent.
+            timer.start(0)
+        return super().eventFilter(obj, event)
+
+    def _catalog_result_changed(self):
+        if self._aex_closing or not self._aex_reconcile_pending:
+            return
+        from . import ui_aex_catalog as K
+        # A receipt is not a proof of file state. Never refresh by sending a
+        # mutation again, and never write Pi history/ownership from this seam.
+        c = self._aex_ctrl
+        if c.phase not in (K.Phase.DONE, K.Phase.UNCERTAIN):
+            return
+        p = self.inventory_pane
+        p.invalidate()
+        self._aex_reconcile_pending = False
+        self.log("info", "Тестовый ответ AEX: получена квитанция. Обновите список." if c.phase is K.Phase.DONE else
+                 "Исход операции AEX неизвестен. Проверьте квитанции, не повторяйте удаление.")
+        if self.isVisible() and not self.isMinimized() and self.workspace_tabs.currentWidget() is p:
+            p.show_aex_review(True)
+            p._update_preview_actions()
+
+    def _expire_inventory_menu(self, *_):
+        self._inventory_menu_epoch += 1
+        if self._manual_aex is not None:
+            self._manual_aex.invalid.set()
+        menu = self._inventory_popup
+        if menu is not None:
+            menu.close()
+
+    def _inventory_context_ready(self):
+        p = self.inventory_pane
+        return (self.session is None and self.isVisible() and not self.isMinimized()
+                and p.isVisible() and not p.running and self.workspace_tabs.currentWidget() is p
+                and self._registered_picker is None
+                and not (self._cep_actions and self._cep_actions.dialog is not None)
+                and not (self._key_actions and self._key_actions.dialog is not None))
+
+    def _inventory_context_stamp(self):
+        p = self.inventory_pane
+        if not self._inventory_context_ready() or not p._snapshot_stamp or not p._selected:
+            return None
+        if not p._selected <= p._leaves.keys() or not p._selected <= p._subjects.keys():
+            return None
+        return (self._inventory_menu_epoch, p._snapshot_revision, p._snapshot_stamp, p._view_epoch,
+                p._key_epoch, frozenset(p._subjects[key] for key in p._selected),
+                p._subjects.get(p._active))
+
+    def _inventory_context_leaf(self):
+        p = self.inventory_pane
+        if p._active is None or p._active not in p._selected:
+            return None
+        entry = p._leaves.get(p._active)
+        if entry is None:
+            return None
+        item, row = entry
+        if item.treeWidget() is not p.tree or item.isHidden():
+            return None
+        ancestor = item.parent()
+        while ancestor is not None:
+            if ancestor.isHidden() or not ancestor.isExpanded():
+                return None
+            ancestor = ancestor.parent()
+        return row
+
+    def _private_claim(self, mode):
+        profile = self._private_aex or self._machine_catalog
+        if profile is None or self._single_dialog is not None:
+            return None
+        if mode == "receipts":
+            return profile
+        if mode != "put" or self.inventory_pane.selected_count != 1:
+            return None
+        row = self._inventory_context_leaf()
+        if (profile.candidate(row) is not None if self._machine_catalog else profile.matches(row)):
+            pane = self.inventory_pane
+            return profile, row, pane._snapshot_stamp, pane._view_epoch
+
+    def _private_open(self, mode, claim):
+        if claim is None or not self._inventory_context_ready() or claim != self._private_claim(mode):
+            return
+        from .ui_single_aex import SingleDialog
+        profile = self._private_aex
+        stamp = self._inventory_context_stamp()
+        catalog = self._machine_catalog
+        if catalog:
+            from .ui_machine_catalog import choose, prepare
+            profile = choose(self, catalog) if mode == "receipts" else prepare(self, catalog, claim[1])
+            if profile is None:
+                return
+        def current():
+            return (self._inventory_context_ready() and
+                    (self._machine_catalog is catalog if catalog else self._private_aex == profile) and
+                    (mode == "receipts" or (stamp is not None and stamp == self._inventory_context_stamp()
+                     and self.inventory_pane.selected_count == 1 and self._inventory_context_leaf() == claim[1])))
+        if not current():
+            return
+        dialog = self._single_dialog = SingleDialog(self, profile=profile, restore=mode == "receipts",
+                                                    current=current)
+        try:
+            dialog.exec()
+        finally:
+            self._single_dialog = None
+            dialog.deleteLater()
+            if dialog.attempted:
+                self.inventory_pane.invalidate()
+                self.inventory_pane.refresh()
+
+    def _open_single_test(self):
+        if self._single_dialog is not None or not self._inventory_context_ready():
+            return
+        from .ui_single_aex import SingleDialog
+        dialog = self._single_dialog = SingleDialog(self)
+        try:
+            dialog.exec()
+        finally:
+            self._single_dialog = None
+            dialog.deleteLater()
+
+    def _inventory_delete_reason(self, row):
+        p = self.inventory_pane
+        if not self._inventory_context_ready():
+            return "Завершите текущую проверку или операцию."
+        if p.selected_count != 1 or row is None:
+            return "Удаление группы или нескольких объектов пока недоступно."
+        kind = row.root.kind
+        parts = tuple(x.casefold() for x in row.relative.parts)
+        if kind == "ae_plugins" and len(parts) >= 2 and parts[:2] == ("effects", "mochaae"):
+            return "Mocha AE входит в комплект Adobe: отдельно не удаляется."
+        if kind in ("cep_x86", "cep_x64"):
+            return "Для общей папки CEP нужен проверенный исполнитель с правами администратора."
+        if kind == "cep_user":
+            return "Не удалось подтвердить отдельную пользовательскую CEP-папку."
+        if row.kind == "aex":
+            return "Для этого AEX пока нет проверенного маршрута удаления."
+        return "Для этого объекта нет подтверждённого маршрута удаления."
+
+    def _inventory_open_location(self, expected):
+        row = self._inventory_context_leaf()
+        if row is None or row != expected or not self._inventory_context_ready():
+            self.log("warn", "Расположение не открыто: выбор изменился. Удаление не запускалось.")
+            return
+        folder = row.location.parent
+        label = _journal_location(folder)
+        def unavailable():
+            self.log("warn", f"Расположение не открыто: нет безопасного доступного каталога. Удаление не запускалось.\n{label}")
+        try:
+            # Always a containing DIRECTORY, never the plugin file, installed
+            # program or registry command. Recheck a local non-reparse path.
+            if (not folder.is_absolute() or
+                    (sys.platform == "win32" and (len(folder.drive) != 2 or folder.drive[1] != ":"))):
+                unavailable();return
+            if not folder.is_dir() or any(
+                    part.is_symlink() or getattr(part.lstat(), "st_file_attributes", 0) & 0x400
+                    for part in (folder, *folder.parents)):
+                unavailable();return
+            if QDesktopServices.openUrl(QUrl.fromLocalFile(str(folder))):
+                self.log("info", f"Открытие расположения передано Windows. Удаление не запускалось.\n{label}")
+            else:
+                self.log("warn", f"Windows не приняла запрос открытия расположения. Удаление не запускалось.\n{label}")
+        except (OSError, ValueError):
+            unavailable()
+
+    def _show_inventory_context_menu(self, pos):
+        p = self.inventory_pane
+        # The pane emitted this only for the clicked valid row. This entry
+        # never manufactures selection from a raw location or a vendor label.
+        if (type(pos) is not QPoint or self._inventory_popup is not None
+                or not p.selected_count or not self._inventory_context_ready()):
+            return
+        # Reuse the exact footer menu's one-shot claims. Opening the context
+        # menu is a fresh review boundary, not a deletion or a consent.
+        p._capture_preview_menu()
+        stamp = self._inventory_context_stamp()
+        if stamp is None:
+            p._drop_closed_menu()
+            return
+        row = self._inventory_context_leaf()
+        cep_claim = p._cep_menu_claim
+        aex_claim = p._aex_claim.get("put")
+        cep_allowed = (cep_claim is not None and self._cep_actions is not None
+                       and cep_claim == self._current_cep_selection())
+        aex_allowed = (aex_claim is not None and self._aex_ctrl is not None
+                        and aex_claim == self._catalog_claim("put"))
+        private_allowed = aex_claim is not None and aex_claim == self._private_claim("put")
+        if cep_allowed:
+            route = "cep"
+            reason = "Проверка состава, затем отдельное подтверждение переноса папки в карантин."
+        elif aex_allowed:
+            route = "aex"
+            reason = "Только тестовый маршрут: проверка файла и отдельное подтверждение."
+        elif private_allowed:
+            route = "private"
+            reason = ("Вся папка панели для всех пользователей. Проверка состава и подтверждение Windows."
+                      if row.kind == "cep" else
+                      "Проверка точного файла, новая резервная копия и отдельное подтверждение Windows.")
+        else:
+            route = None
+            reason = self._inventory_delete_reason(row)
+        review_claim = p._pending_menu.get("artifact", (None, None))
+        review_ready = review_claim[0] is not None and review_claim[0] == p._preview_request("artifact")
+        key = self._current_saved_key()
+        key_change = key is not None and p.can_offer_key_change(key)
+        menu = _InventoryContextMenu(self)
+        menu.setObjectName("InventoryContextMenu")
+        paths = p.selected_removal_paths()
+        def blocked():
+            if self._inventory_popup is menu and stamp == self._inventory_context_stamp():
+                self.log("warn", f"Удаление недоступно: {reason} Операция не запускалась.\n{paths}")
+            else:
+                self.log("warn", f"Удаление не запускалось: выбор устарел.\n{paths}")
+        menu.blockedDeleteRequested.connect(blocked)
+        menu.setToolTipsVisible(True)
+        def action(name, text, enabled=True, tip=""):
+            a = menu.addAction(text)
+            a.setObjectName(name)
+            a.setEnabled(bool(enabled))
+            if tip:
+                a.setToolTip(tip)
+                a.setStatusTip(tip)
+            return a
+        delete = action("InventoryContextDelete", "Удалить (в карантин)…", route is not None, reason)
+        if route is None:
+            action("InventoryContextReason", reason, False)
+        review = action("InventoryContextPreview", "Проверить удаление…", review_ready,
+                        "Только предпросмотр последствий. Файлы не перемещаются.")
+        manual = None
+        if p._native_factory is not None and p.selected_count == 1 and not aex_allowed:
+            from .ui_manual_aex import ManualAex, available
+            if available(row):
+                manual = action("InventoryContextManualAex", "Проводник и проверка AEX…", True,
+                                "Ручное действие. Pi проверит исходный путь и идентичность файла.")
+        location = action("InventoryContextLocation", "Открыть расположение", row is not None,
+                          "Откроется папка, содержащая выбранный объект.")
+        programs = action("InventoryContextPrograms", "Программы Windows…", self._cep_actions is not None,
+                          "Отдельный ручной поиск зарегистрированной программы; не удаляет текущую строку.")
+        menu.addSeparator()
+        enable = action("InventoryContextEnable", "Включить в AE…", key_change)
+        disable = action("InventoryContextDisable", "Выключить в AE…", key_change)
+        info = action("InventoryContextEffectInfo", "Настройки эффекта…", key is not None)
+        self._inventory_popup = menu
+        try:
+            chosen = menu.exec(pos)
+            # QMenu.exec has a nested event loop: revalidate even on an
+            # action which was enabled when the popup was built.
+            if chosen is None:
+                return
+            if (self._inventory_popup is not menu or stamp != self._inventory_context_stamp()):
+                if chosen in (delete, review):
+                    self.log("warn", f"Запрос не выполнен: выбор или список изменился. Удаление не запускалось.\n{paths}")
+                return
+            if not chosen.isEnabled():
+                if chosen is delete:
+                    blocked()
+                return
+            if chosen is delete:
+                if route == "cep" and cep_claim == p._cep_menu_claim == self._current_cep_selection():
+                    p._request_cep()       # original confirmed user-CEP dialog
+                elif route == "aex" and aex_claim == p._aex_claim.get("put") == self._catalog_claim("put"):
+                    p._request_aex("put")  # existing isolated catalog fixture only
+                elif route == "private" and aex_claim == p._aex_claim.get("put") == self._private_claim("put"):
+                    p._request_aex("put")
+                else:
+                    self.log("warn", f"Удаление не запускалось: разрешение для текущего выбора устарело.\n{paths}")
+            elif chosen is review and review_claim == p._pending_menu.get("artifact") and review_claim[0] == p._preview_request("artifact"):
+                p._request_preview("artifact")  # original read-only preview
+            elif chosen is review:
+                self.log("warn", f"Предпросмотр недоступен: выбор изменился. Удаление не запускалось.\n{paths}")
+            elif chosen is manual:
+                def current():
+                    return stamp == self._inventory_context_stamp() and row == self._inventory_context_leaf()
+                def report(level, text):
+                    self.log(level, f"{text}\n{paths}")
+                dialog = self._manual_aex = ManualAex(self, row, current, report)
+                try:
+                    dialog.exec()
+                finally:
+                    self._manual_aex = None
+                    dialog.deleteLater()
+            elif chosen is location:
+                self._inventory_open_location(row)
+            elif chosen is programs and self._cep_actions is not None:
+                self._open_registered_picker()  # no leaf, path or selected product passed
+            elif chosen in (enable, disable, info) and key is not None and key == self._current_saved_key():
+                mode = "info" if chosen is info else chosen is enable
+                if mode == "info" or p.can_offer_key_change(key):
+                    self._open_saved_key(mode)
+        finally:
+            self._inventory_popup = None
+            p._drop_closed_menu()
+            menu.deleteLater()
+
+    def _current_saved_key(self):
+        p = self.inventory_pane
+        if (self._key_actions is None or self.session is not None or not self.isVisible()
+                or self.isMinimized() or not p.isVisible() or self.workspace_tabs.currentWidget() is not p):
+            return None
+        return p.current_saved_key()
+
+    def _open_saved_key(self, mode):
+        if self._current_saved_key() is None:
+            return
+        if mode == "info":
+            self._key_actions.open_info()
+        elif type(mode) is bool and self.inventory_pane.can_offer_key_change(self._current_saved_key()):
+            self._key_actions.open_change(mode)
+
+    def _open_saved_history(self):
+        if (self._key_actions and self.session is None and self.isVisible() and not self.isMinimized()
+                and self.workspace_tabs.currentWidget() is self.history_pane):
+            self._key_actions.open_recovery()
+
+    def _saved_key_changed(self):
+        # A refresh signal includes an uncertain outcome. Forget stale flags and
+        # await a new scan, never infer that a running AE has changed.
+        pane = self.inventory_pane
+        pane.invalidate()
+        if self.isVisible() and not self.isMinimized() and pane.isVisible() and not pane.running:
+            pane.refresh()
+
+    def changeEvent(self, event):
+        super().changeEvent(event)
+        if event.type() == QEvent.Type.WindowStateChange and hasattr(self, "_inventory_menu_epoch"):
+            self._expire_inventory_menu()
+        if event.type() == QEvent.Type.WindowStateChange and getattr(self, "_aex_ctrl", None):
+            self._expire_catalog()
+        if event.type() == QEvent.Type.WindowStateChange and getattr(self, "_key_actions", None):
+            self.inventory_pane.expire_key_context()
+
+    def hideEvent(self, event):
+        super().hideEvent(event)
+        if hasattr(self, "_inventory_menu_epoch"):
+            self._expire_inventory_menu()
+        if getattr(self, "_aex_ctrl", None):
+            self._expire_catalog()
+
+    def showEvent(self, event):
+        super().showEvent(event)
+        if getattr(self, "_aex_ctrl", None):
+            self.inventory_pane._update_preview_actions()
+
+    def _current_cep_selection(self):
+        p = self.inventory_pane
+        if (self.session is not None or self.workspace_tabs.currentWidget() is not p
+                or not self.isVisible() or self.isMinimized()):
+            return None
+        return p.current_cep_selection()
+
+    def _open_selected_cep(self, expected):
+        if self._cep_actions and expected is not None and expected == self._current_cep_selection():
+            self._cep_actions.open_selected()
+
+    def _open_cep_history(self):
+        if (self._cep_actions and self.session is None and self.isVisible() and not self.isMinimized()
+                and self.workspace_tabs.currentWidget() is self.history_pane):
+            self._cep_actions.open_history()
+
+    def _log_cep_outcome(self, note):
+        from .ui_cep_mutation import CepOutcome
+        if type(note) is not CepOutcome or note.action not in ("quarantine","restore"):
+            return
+        action = "Карантин CEP" if note.action == "quarantine" else "Восстановление CEP"
+        status = {
+            "preview": ("info", "Предпросмотр готов; ждём отдельного подтверждения"),
+            "started": ("step", "Перенос подтверждён, начата операция"),
+            "cancelled": ("info", "Отменено до переноса"),
+            "refused": ("warn", "Не выполнено: проверка не пройдена"),
+            "quarantined": ("ok", "Успешно перемещена в карантин вся папка"),
+            "restored": ("ok", "Успешно восстановлена вся папка"),
+            "unknown": ("warn", "Результат не подтверждён. Не повторяйте операцию; проверьте История → Карантин CEP"),
+        }.get(note.status)
+        if status is None:
+            return
+        level, heading = status
+        operation = f"\nЗапись карантина: {_journal_location(note.operation)}" if note.operation else ""
+        self.log(level, f"{action}: {heading}. {note.reason}\n{_journal_location(note.target)}{operation}")
+
+    def _cep_result_changed(self):
+        # The service requests reconciliation on both success and uncertain
+        # outcomes. Do not equate this notification with a successful move.
+        self.inventory_pane.invalidate()
+        self.log("info", "Список плагинов требует обновления. Нажмите «Обновить».")
+
+    def _open_registered_picker(self):
+        if (self._cep_actions is None or self.session is not None or not self.isVisible() or self.isMinimized()
+                or self.workspace_tabs.currentWidget() is not self.inventory_pane):
+            return
+        if self._registered_picker is not None:
+            self._registered_picker.raise_()
+            self._registered_picker.activateWindow()
+            return
+        # No names, selection, program paths or commands are sent to the picker.
+        from .ui_registered_products import open_registered_product_picker
+        try:
+            dlg = open_registered_product_picker(self)
+        except Exception:
+            self.log("warn", "Список штатных программ не открыт. Удаление не запускалось.")
+            return
+        self.log("info", "Открыто окно выбора зарегистрированного продукта в Pi. Удаление не запускалось.")
+        self._registered_picker = dlg
+        dlg.finished.connect(lambda _result: self._forget_registered_picker(dlg))
+
+    def _forget_registered_picker(self, dlg):
+        if self._registered_picker is dlg:
+            self._registered_picker = None
+
+    def _retire_install_audit(self):
+        if self._install_audit is not None:
+            self._install_audit.retire()
+            self._install_audit = None
+
+    def _mark_history_requested(self, *_):
+        self._requested_history = True
+
+    def _on_history_committed(self):
+        if self._install_audit is None:
+            return  # already closing or an isolated workspace
+        h = self.history_pane
+        # Opening a tab must never open the user's SQLite. Only automatically
+        # refresh an already requested, currently visible and idle history.
+        if (self._requested_history and self.isVisible() and not self.isMinimized()
+                and h.isVisible() and self.workspace_tabs.currentWidget() is h
+                and not h.busy and h.reload.isEnabled()):
+            h.reload.click()
+        else:
+            self.log("info", "Отчёт записан. Во вкладке «История» нажмите «Обновить».")
+
     def _session_entry(self, i):
         return self.entries.get(self.session_ids[i]) if 0 <= i < len(self.session_ids) else None
 
@@ -1277,15 +2283,19 @@ class MainWindow(QMainWindow):
         e = self._session_entry(i)
         if e:
             e.status = "installing"
+            e.last_result = None
             self._update_item(e)
             self.log("head", f"══ {e.path.name}")
 
-    def _on_archive_finished(self, i, ok):
+    def _on_archive_finished(self, i, result):
         e = self._session_entry(i)
         if e:
-            e.status = "installed" if ok else "partial"
+            e.last_result = result
+            unconfirmed = getattr(self.session, "_legacy_unconfirmed", False) is True
+            e.status = "needs_review" if unconfirmed else result_key(result)
             self._update_item(e)
-            self.log("ok" if ok else "error", "Установлено" if ok else "Установка завершилась с ошибками")
+            level = "warn" if unconfirmed else "error" if result.status == "failed" else "ok" if result.succeeded else "warn"
+            self.log(level, ('По сообщению установщика (не подтверждено): ' if unconfirmed else "") + core.describe_result(result))
         self.progress.setValue(i + 1)
         self.progress_label.setText(f"{i + 1} / {len(self.session_ids)}")
 
@@ -1310,24 +2320,33 @@ class MainWindow(QMainWindow):
         holder["event"].set()
 
     def _on_completed(self, error):
+        # A failed or interrupted install can still have changed individual files.
+        self.inventory_pane.invalidate()
         for i in range(len(self.session_ids)):
             e = self._session_entry(i)
             if e and e.status in ("waiting", "installing"):
-                e.status = "partial" if e.status == "installing" else "ready"
+                e.status = "needs_review" if e.status == "installing" else "ready"
                 self._update_item(e)
         if error:
-            self.log("error", f"Установка не выполнена: {error}")
+            self.log("error", f"Сеанс прерван, проверьте результат незавершённых шагов: {error}")
+        elif getattr(self.session, "_legacy_unconfirmed", False) is True:
+            self.log("warn", 'Установщик сообщил о завершении. Результат не подтверждён; повторная установка не запущена.')
         else:
             done = sum(1 for i in range(len(self.session_ids))
                        if (e := self._session_entry(i)) and e.status == "installed")
-            self.log("head", f"Готово: установлено {done} из {len(self.session_ids)}")
+            self.log("head", f"Сеанс завершён. Подтверждённых установок: {done} из {len(self.session_ids)}")
         self.session.wait()
+        # Read only after this exact session has finished and the preceding
+        # inventory invalidation has cancelled any read of the old revision.
+        refresh_committed = self.session._history_commit_durable is True
         self.session = None
         self.session_ids = []
         self.progress.hide()
         self.progress_label.setText("")
         self._refresh_buttons()
         self.render_plan()
+        if refresh_committed:
+            self._on_history_committed()
 
     # ---------- dialogs
 
@@ -1355,14 +2374,44 @@ class MainWindow(QMainWindow):
         return box.clickedButton() is y
 
     def closeEvent(self, event):
+        if self.updates and self.updates.operation == "download":
+            self.updates.stop.set()
+            event.ignore()
+            return
+        if (self._manual_aex is not None or self._single_dialog is not None
+                or getattr(self._registered_picker, "removing", False)):
+            event.ignore()
+            return
         if self.session:
             self.message_box("Идёт установка", "Дождитесь окончания установки.", QMessageBox.Icon.Warning)
             event.ignore()
             return
+        if self._key_actions is not None and not self._key_actions.request_close():
+            event.ignore()
+            return
+        if self._cep_actions is not None and not self._cep_actions.request_close():
+            event.ignore()
+            return
+        if self._registered_picker is not None:
+            self._registered_picker.reject()
+        if not self.history_pane.request_close():
+            self.workspace_tabs.setCurrentWidget(self.history_pane)
+            event.ignore()
+            return
+        if self.updates and self.updates.staged and not self.updates.apply():
+            event.ignore()
+            return
+        if self._aex_ctrl is not None:
+            self._aex_closing = True
+            self._aex_ctrl.close()
+        if self._origin_panel is not None:
+            self._origin_panel.shutdown()
+        self.inventory_pane.invalidate()
         self.pool.waitForDone(3000)
         for e in self.entries.values():
             if e.tmp:
                 shutil.rmtree(e.tmp, ignore_errors=True)
+        self._retire_install_audit()
         event.accept()
 
 
@@ -1386,8 +2435,14 @@ def run_gui(argv):
     paths, sandbox = [], None
     it = iter(argv)
     for a in it:
-        if a == "--sandbox":
-            sandbox = next(it, None)
+        if a == "--sandbox" or a.startswith("--sandbox="):
+            if sandbox is not None:
+                return 2
+            value = next(it, None) if a == "--sandbox" else a.partition("=")[2]
+            try:
+                sandbox = _sandbox_directory(value)
+            except ValueError:
+                return 2
         else:
             paths.append(a)
     try:  # своя иконка в панели задач, а не иконка python.exe
@@ -1402,6 +2457,9 @@ def run_gui(argv):
     app.setStyleSheet(QSS)
     app.setWindowIcon(make_icon())
     w = MainWindow(paths, sandbox)
+    if sys.platform == "win32" and sandbox is None and not core.is_admin():
+        from .ui_updates import UpdateBar
+        w.updates = UpdateBar(w)
     w.show()
     return app.exec()
 

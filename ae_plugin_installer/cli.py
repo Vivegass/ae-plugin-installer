@@ -14,6 +14,7 @@ import os
 import subprocess
 import sys
 import tempfile
+import zipfile
 from pathlib import Path
 
 from . import core
@@ -202,8 +203,68 @@ def main(argv=None):
             input("\nНажмите Enter, чтобы закрыть окно...")
 
 
+def archive_notice(status, reason):
+    return core.RunResult((core.StepResult(-1, None, "archive", status, reason),),
+                          stopped=status in (core.Outcome.FAILED, core.Outcome.CANCELLED))
+
+
+def _execute_with_history(plan, ui, roots, sandbox, *, extracted_root, single_archive):
+    """Run once. Only the ordinary process that witnessed the work may write its report."""
+    if sandbox is not None or core.is_admin():
+        return core.execute_result(plan, ui, roots, sandbox)
+
+    from copy import deepcopy
+    from uuid import uuid4
+
+    submitted = pending = None
+    try:
+        # Plan.to_dict() retains some mutable lists. Keep an independent pre-run snapshot.
+        if (type(plan) is core.Plan and len(plan.steps) <= 2048
+                and sum(len(s.actions) for s in plan.steps) <= 4096 and len(roots) <= 64):
+            request_id = uuid4()
+            hosts = tuple(roots)
+            submitted = deepcopy(plan)
+    except Exception:
+        submitted = None
+
+    try:
+        if (submitted is not None and single_archive and len(hosts) == 1
+                and str(submitted.root) == str(extracted_root)
+                and any(a.kind == "copy" and a.item.suffix.lower() == ".aex" for a in submitted.actions)):
+            from . import install_origin
+            pending = install_origin.before_copy(submitted, hosts, None, request_id=request_id,
+                                                 extracted_root=extracted_root)
+    except Exception:
+        ui.warn("Не удалось сверить файл до установки. Подтверждения его происхождения не будет.")
+
+    # Audit I/O must never trigger, retry, or change the actual installation.
+    result = core.execute_result(plan, ui, roots, sandbox)
+    recorded = False
+    try:
+        if (submitted is not None and type(result) is core.RunResult
+                and submitted.to_dict() == plan.to_dict() and hosts == tuple(roots)):
+            observation = None
+            if pending is not None and result.succeeded and not result.stopped:
+                try:
+                    observation = install_origin.after_copy(pending, submitted, result, hosts, None,
+                                                            request_id=request_id)
+                except Exception:
+                    ui.warn("Не удалось сверить файл после установки. Подтверждения его происхождения не будет.")
+            from .install_audit import record_completed
+            audit = record_completed(submitted, result, hosts, None, request_id=request_id,
+                                     copy_observation=observation)
+            recorded = audit.status in ("recorded", "duplicate")
+    except Exception:
+        recorded = False
+    if not recorded:
+        ui.warn("Pi: отчёт не записан в историю SQLite; установка не повторяется.")
+    return result
+
+
 def run(args):
-    if args.sandbox:
+    global _ae_choice
+    _ae_choice = None  # cache selection for this invocation, not the next one
+    if args.sandbox and not args.dry_run:
         core.set_log_file(Path(args.sandbox) / "install_log.txt")
     archives = collect_archives(args.paths or [Path.cwd()])
     if not archives:
@@ -221,7 +282,10 @@ def run(args):
             argv.append("--ofx" if args.ofx else "--no-ofx")
         if relaunch_as_admin(argv):
             args.pause = False
-            return 0
+            print("Открыто окно установщика. Итоговый результат будет в нём; текущий процесс его не получил.")
+            print("В историю Pi (SQLite) эта установка не попадёт: отдельное окно не возвращает отчёт. "
+                  "Текстовый журнал установщика по-прежнему ведётся.")
+            return 2
         print(f"{C_YELLOW}Не удалось получить права администратора, пробую без них.{C_RESET}")
 
     print(f"{C_DIM}Распаковка: {core.extractor_summary()}{C_RESET}")
@@ -238,40 +302,43 @@ def run(args):
         if not ui.ask("Продолжить всё равно?", default=False):
             return 1
 
+    if not args.dry_run and not args.sandbox and core.is_admin():
+        ui.info("Консоль запущена от администратора. Установка попадёт только в текстовый журнал, "
+                "без записи в пользовательскую историю Pi (SQLite).")
+
     results = []
     for archive in archives:
+        # No mutating step may start until analysis and preview have both finished.
         with tempfile.TemporaryDirectory(prefix="aeinst_") as tmp:
             root = Path(tmp)
             try:
                 core.extract(archive, root, args.password)
                 core.extract_nested(root, args.password)
-            except RuntimeError as e:
-                print(f"\n{C_RED}✗ {archive.name}: не удалось распаковать — {e}{C_RESET}")
-                results.append((archive.name, "ошибка распаковки"))
-                continue
-            full_plan = core.analyze(archive, root)
-            print_plan(full_plan, choose_ae(args), hosts)
-            plan = full_plan.only(hosts)
-            if not plan.actions:
-                status = "только OFX (--ofx)" if full_plan.actions else "нечего устанавливать"
-                results.append((archive.name, status))
-                continue
-            if args.dry_run:
-                results.append((archive.name, "план"))
-                continue
-            print()
-            if not ui.ask(f"{C_BOLD}Установить {archive.name}?{C_RESET}"):
-                results.append((archive.name, "пропущен"))
-                continue
-            ok = core.execute(plan, ui, choose_ae(args), args.sandbox)
-            results.append((archive.name, "установлен" if ok else "с ошибками"))
+                full_plan = core.analyze(archive, root)
+                roots = choose_ae(args)
+                print_plan(full_plan, roots, hosts)
+                plan = full_plan.only(hosts)
+            except (OSError, RuntimeError, ValueError, zipfile.BadZipFile) as e:
+                ui.error(f"{archive.name}: не удалось подготовить план: {e}")
+                result = archive_notice(core.Outcome.FAILED, "prepare_failed")
+            else:
+                if not plan.actions:
+                    result = archive_notice(core.Outcome.SKIPPED, "nothing_to_install")
+                elif args.dry_run:
+                    result = archive_notice(core.Outcome.PLANNED, "dry_run")
+                elif not ui.ask(f"{C_BOLD}Установить {archive.name}?{C_RESET}"):
+                    result = archive_notice(core.Outcome.CANCELLED, "user_declined")
+                else:
+                    result = _execute_with_history(plan, ui, roots, args.sandbox, extracted_root=root,
+                                                   single_archive=len(archives) == 1)
+        results.append((archive.name, result))
 
     print(f"\n{C_BOLD}Итог:{C_RESET}")
-    for name, status in results:
-        color = C_GREEN if status in ("установлен", "план") else C_YELLOW
-        print(f"  {color}{status:<20}{C_RESET} {name}")
-    return 0 if all(s in ("установлен", "план", "пропущен") for _, s in results) else 1
-
+    for name, result in results:
+        label = core.describe_result(result)
+        color = C_GREEN if result.succeeded or result.status == "planned" else C_YELLOW
+        print(f"  {color}{label:<20}{C_RESET} {name}")
+    return 0 if all(r.succeeded or r.status == "planned" for _, r in results) else 1
 
 if __name__ == "__main__":
     sys.exit(main())
